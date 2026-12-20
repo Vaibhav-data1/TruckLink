@@ -5,7 +5,8 @@ import './App.css'
 import { getTrackingStatus, startLiveTracking, startLocationPolling, TRACKING_INTERVAL_MS } from './tracking.js'
 import { DEMO_BOOKING, DEMO_ROUTE, demoLocationAt } from './demoTracking.js'
 
-const API = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+const API = import.meta.env.VITE_API_URL
+  || (import.meta.env.PROD ? 'https://trucklink-96g9.onrender.com' : 'http://localhost:8000')
 const DEMO_TRACKING_ENABLED = !import.meta.env.PROD && import.meta.env.VITE_DEMO_TRACKING === 'true'
 const CURRENT_YEAR = new Date().getFullYear()
 const CURRENT_HOUR = new Date().getHours()

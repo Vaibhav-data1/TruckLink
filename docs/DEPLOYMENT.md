@@ -12,7 +12,7 @@ Deploy the backend and frontend as separate Render services so the frontend can 
 - Start command: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`.
 - Configure `DATABASE_URL` with the Render PostgreSQL internal URL.
 - Set a long, random `JWT_SECRET`; do not use the code's local-development fallback.
-- Set `CORS_ORIGINS` to the exact HTTPS frontend origin(s), comma-separated.
+- Set `CORS_ORIGINS` to the exact HTTPS frontend origin(s), comma-separated. For the current production site, include `https://trucklink-1-7lcz.onrender.com`.
 - Set `DOCUMENT_DIR` to a mounted persistent disk path if uploaded PDFs must survive service replacement/redeploy.
 - `DEMO_OTP` controls whether the development OTP is returned in API output. Disable it in a deployment where codes should not be exposed.
 
@@ -21,11 +21,11 @@ Deploy the backend and frontend as separate Render services so the frontend can 
 - Root directory: `frontend`.
 - Build command: `npm install && npm run build`.
 - Publish directory: `dist`.
-- Set `VITE_API_URL` to the HTTPS backend origin.
+- Set `VITE_API_URL` to `https://trucklink-96g9.onrender.com`. If omitted, production builds use this backend URL; local builds continue to use `http://localhost:8000`.
 - Do not set `VITE_DEMO_TRACKING` in production. Even if configured, the frontend checks `import.meta.env.PROD` and hides the demo mode.
 - Configure the static site's SPA fallback so non-asset navigation paths serve `index.html`.
 
-The service worker caches the application shell and static Vite assets only. It bypasses `/api/` completely, so authenticated tracking data and document responses are not stored in Cache Storage. PDFs explicitly saved offline by a user remain in IndexedDB.
+The service worker caches the application shell and static Vite assets only. It bypasses `/api/` completely, so authenticated tracking data and document responses are not stored in Cache Storage. Its versioned cache is replaced on activation so newly deployed clients do not retain older shell caches. PDFs explicitly saved offline by a user remain in IndexedDB.
 
 ## Database migration
 
