@@ -13,7 +13,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
-from sqlalchemy import Float, ForeignKey, Integer, String, Text, create_engine, select, update
+from sqlalchemy import Boolean, Float, ForeignKey, Index, Integer, String, Text, create_engine, inspect, select, text, update
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 
@@ -37,6 +37,10 @@ MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
 
 class Base(DeclarativeBase):
     pass
+
+
+def generate_tracking_number() -> str:
+    return f"TL-{datetime.now(timezone.utc).year}-{secrets.token_hex(4).upper()}"
 
 
 class User(Base):
@@ -75,7 +79,12 @@ class FreightRequest(Base):
     otp_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
     otp_kind: Mapped[str | None] = mapped_column(String(12), nullable=True)
     otp_expires_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    tracking_number: Mapped[str] = mapped_column(String(24), nullable=False, default=generate_tracking_number)
+    location_sharing_consent: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(default=lambda: datetime.now(timezone.utc))
+
+
+Index("uq_freight_requests_tracking_number", FreightRequest.tracking_number, unique=True)
 
 
 class Payment(Base):
@@ -97,6 +106,9 @@ class Location(Base):
     driver_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     latitude: Mapped[float] = mapped_column(Float)
     longitude: Mapped[float] = mapped_column(Float)
+    accuracy: Mapped[float | None] = mapped_column(Float, nullable=True)
+    speed: Mapped[float | None] = mapped_column(Float, nullable=True)
+    heading: Mapped[float | None] = mapped_column(Float, nullable=True)
     recorded_at: Mapped[datetime] = mapped_column(default=lambda: datetime.now(timezone.utc))
 
 
@@ -111,7 +123,41 @@ class Document(Base):
     created_at: Mapped[datetime] = mapped_column(default=lambda: datetime.now(timezone.utc))
 
 
-Base.metadata.create_all(engine)
+def migrate_database(database_engine=engine):
+    Base.metadata.create_all(database_engine)
+    column_additions = {
+        "freight_requests": {
+            "tracking_number": "VARCHAR(24)",
+            "location_sharing_consent": "BOOLEAN NOT NULL DEFAULT FALSE",
+        },
+        "locations": {
+            "accuracy": "FLOAT",
+            "speed": "FLOAT",
+            "heading": "FLOAT",
+        },
+    }
+    with database_engine.begin() as connection:
+        inspector = inspect(connection)
+        for table_name, columns in column_additions.items():
+            existing = {column["name"] for column in inspector.get_columns(table_name)}
+            for name, definition in columns.items():
+                if name not in existing:
+                    connection.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {name} {definition}"))
+        rows = connection.execute(
+            text("SELECT id FROM freight_requests WHERE tracking_number IS NULL OR tracking_number = ''")
+        ).scalars()
+        for booking_id in rows:
+            connection.execute(
+                text("UPDATE freight_requests SET tracking_number = :tracking_number WHERE id = :booking_id"),
+                {"tracking_number": generate_tracking_number(), "booking_id": booking_id},
+            )
+        connection.execute(
+            text("CREATE UNIQUE INDEX IF NOT EXISTS uq_freight_requests_tracking_number "
+                 "ON freight_requests (tracking_number)")
+        )
+
+
+migrate_database()
 
 app = FastAPI(title="TruckLink API", version="1.0.0")
 allowed_origins = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "*").split(",")]
@@ -239,6 +285,13 @@ class VerifyOtpInput(BaseModel):
 class LocationInput(BaseModel):
     latitude: float = Field(ge=-90, le=90)
     longitude: float = Field(ge=-180, le=180)
+    accuracy: float | None = Field(default=None, ge=0, le=100000)
+    speed: float | None = Field(default=None, ge=0, le=1000)
+    heading: float | None = Field(default=None, ge=0, lt=360)
+
+
+class LocationConsentInput(BaseModel):
+    consent: bool
 
 
 def user_view(user: User) -> dict:
@@ -263,6 +316,8 @@ def booking_view(booking: FreightRequest, db: Session) -> dict:
         "fare": booking.fare,
         "vehicle_type": booking.vehicle_type,
         "status": booking.status,
+        "tracking_number": booking.tracking_number,
+        "location_sharing_consent": booking.location_sharing_consent,
         "paid": paid,
         "balance": max(booking.fare - paid, 0),
         "created_at": booking.created_at.isoformat(),
@@ -281,6 +336,30 @@ def can_view_booking(booking: FreightRequest, user: User):
         raise HTTPException(status_code=404, detail="Booking not found")
     if user.role == "driver" and booking.driver_id != user.id and booking.status != "open":
         raise HTTPException(status_code=404, detail="Booking not found")
+
+
+def is_booking_participant(booking: FreightRequest, user: User) -> bool:
+    return user.id in {booking.customer_id, booking.driver_id}
+
+
+def tracking_status(booking: FreightRequest, location: Location | None, now: datetime | None = None) -> tuple[str, float | None]:
+    if booking.status in {"delivered", "completed", "cancelled"}:
+        return "TRIP COMPLETED", None
+    if not location:
+        return "WAITING FOR GPS", None
+    recorded = location.recorded_at
+    if recorded.tzinfo is None:
+        recorded = recorded.replace(tzinfo=timezone.utc)
+    age = max(0.0, ((now or datetime.now(timezone.utc)) - recorded).total_seconds())
+    if age <= 10:
+        return "LIVE", age
+    if age <= 30:
+        return "DELAYED", age
+    return "OFFLINE", age
+
+
+def utc_datetime(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
 @app.get("/health")
@@ -402,6 +481,7 @@ def issue_otp(booking_id: int, payload: OtpInput, user: User = Depends(require_r
         booking.status = "awaiting_loading"
     else:
         booking.status = "delivered"
+        booking.location_sharing_consent = False
     db.commit()
     response = {"message": "Demo verification code created. Share it with your driver.", "expires_in_minutes": OTP_TTL_MINUTES}
     if DEMO_OTP:
@@ -431,6 +511,7 @@ def verify_otp(booking_id: int, payload: VerifyOtpInput, user: User = Depends(re
     booking.status = "loading_verified" if payload.kind == "start" else "completed"
     if payload.kind == "delivery":
         booking.driver_id = user.id
+        booking.location_sharing_consent = False
     db.commit()
     return booking_view(booking, db)
 
@@ -449,6 +530,8 @@ def update_status(
     elif user.role != "driver" or booking.driver_id != user.id or booking.status != "loading_verified":
         raise HTTPException(status_code=409, detail="Verify loading before starting this trip")
     booking.status = status
+    if status == "cancelled":
+        booking.location_sharing_consent = False
     db.commit()
     return booking_view(booking, db)
 
@@ -482,33 +565,132 @@ def simulate_payment(booking_id: int, kind: Literal["deposit", "settlement"], us
 @app.post("/api/bookings/{booking_id}/location")
 def add_location(booking_id: int, payload: LocationInput, user: User = Depends(require_role("driver")), db: Session = Depends(get_db)):
     booking = get_booking(booking_id, db)
-    if booking.driver_id != user.id or booking.status != "in_transit":
+    if booking.driver_id != user.id:
+        raise HTTPException(status_code=404, detail="Booking not found")
+    if booking.status != "in_transit" or not booking.location_sharing_consent:
         raise HTTPException(status_code=409, detail="Location sharing is only available during your active trip")
-    location = Location(booking_id=booking.id, driver_id=user.id, latitude=payload.latitude, longitude=payload.longitude)
+    location = Location(
+        booking_id=booking.id,
+        driver_id=user.id,
+        latitude=payload.latitude,
+        longitude=payload.longitude,
+        accuracy=payload.accuracy,
+        speed=payload.speed,
+        heading=payload.heading,
+        recorded_at=datetime.now(timezone.utc),
+    )
     db.add(location)
     db.commit()
-    return {"recorded_at": location.recorded_at.isoformat(), "status": "sharing"}
+    now = datetime.now(timezone.utc)
+    status, age = tracking_status(booking, location, now)
+    return {
+        "id": location.id,
+        "recorded_at": utc_datetime(location.recorded_at).isoformat(),
+        "server_time": now.isoformat(),
+        "status": status,
+        "age_seconds": age,
+        "location": {
+            "id": location.id,
+            "latitude": location.latitude,
+            "longitude": location.longitude,
+            "accuracy": location.accuracy,
+            "speed": location.speed,
+            "heading": location.heading,
+        },
+    }
+
+
+@app.post("/api/bookings/{booking_id}/location/consent")
+def update_location_consent(
+    booking_id: int,
+    payload: LocationConsentInput,
+    user: User = Depends(require_role("driver")),
+    db: Session = Depends(get_db),
+):
+    booking = get_booking(booking_id, db)
+    if booking.driver_id != user.id:
+        raise HTTPException(status_code=404, detail="Booking not found")
+    if payload.consent and booking.status != "in_transit":
+        raise HTTPException(status_code=409, detail="Location sharing is only available during an active trip")
+    booking.location_sharing_consent = payload.consent
+    db.commit()
+    return {"consent": booking.location_sharing_consent}
 
 
 @app.get("/api/bookings/{booking_id}/location")
 def latest_location(booking_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     booking = get_booking(booking_id, db)
     can_view_booking(booking, user)
-    if booking.status not in {"in_transit", "delivered", "completed"}:
+    if booking.status not in {"in_transit", "delivered", "completed", "cancelled"}:
         raise HTTPException(status_code=409, detail="Location is not available before the trip starts")
     location = db.scalar(select(Location).where(Location.booking_id == booking.id).order_by(Location.recorded_at.desc()))
-    if not location:
-        return {"location": None, "stale": True}
     now = datetime.now(timezone.utc)
-    recorded = location.recorded_at
-    if recorded.tzinfo is None:
-        recorded = recorded.replace(tzinfo=timezone.utc)
-    age = (now - recorded).total_seconds()
+    status, age = tracking_status(booking, location, now)
     return {
-        "location": {"latitude": location.latitude, "longitude": location.longitude},
-        "recorded_at": recorded.isoformat(),
-        "stale": age > 300,
+        "tracking_number": booking.tracking_number,
+        "status": status,
+        "age_seconds": age,
+        "server_time": now.isoformat(),
+        "location": None if not location else {
+            "id": location.id,
+            "latitude": location.latitude,
+            "longitude": location.longitude,
+            "accuracy": location.accuracy,
+            "speed": location.speed,
+            "heading": location.heading,
+        },
+        "recorded_at": None if not location else utc_datetime(location.recorded_at).isoformat(),
+        "stale": status in {"DELAYED", "OFFLINE"},
     }
+
+
+@app.get("/api/bookings/{booking_id}/location/history")
+def location_history(
+    booking_id: int,
+    limit: int = 200,
+    after_id: int | None = None,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    booking = get_booking(booking_id, db)
+    if not is_booking_participant(booking, user):
+        raise HTTPException(status_code=404, detail="Booking not found")
+    if booking.status not in {"in_transit", "delivered", "completed", "cancelled"}:
+        raise HTTPException(status_code=409, detail="Location history is not available before the trip starts")
+    if not 1 <= limit <= 500:
+        raise HTTPException(status_code=422, detail="History limit must be between 1 and 500")
+    query = select(Location).where(Location.booking_id == booking.id)
+    if after_id is not None:
+        query = query.where(Location.id > after_id)
+    rows = list(db.scalars(query.order_by(Location.id.desc()).limit(limit)))
+    rows.reverse()
+    return {
+        "tracking_number": booking.tracking_number,
+        "locations": [
+            {
+                "id": row.id,
+                "latitude": row.latitude,
+                "longitude": row.longitude,
+                "accuracy": row.accuracy,
+                "speed": row.speed,
+                "heading": row.heading,
+                "recorded_at": utc_datetime(row.recorded_at).isoformat(),
+            }
+            for row in rows
+        ],
+    }
+
+
+@app.get("/api/tracking/{tracking_number}")
+def lookup_tracking_number(
+    tracking_number: str,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    booking = db.scalar(select(FreightRequest).where(FreightRequest.tracking_number == tracking_number))
+    if not booking or not is_booking_participant(booking, user):
+        raise HTTPException(status_code=404, detail="Tracking number not found")
+    return booking_view(booking, db)
 
 
 @app.post("/api/bookings/{booking_id}/documents", status_code=201)

@@ -1,0 +1,19 @@
+{
+  "id": "/",
+  "name": "TruckLink — Smart Freight & Logistics Platform",
+  "short_name": "TruckLink",
+  "description": "Book freight transport and follow active trips with private GPS tracking.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f7faf8",
+  "theme_color": "#147c68",
+  "icons": [
+    {
+      "src": "/trucklink-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

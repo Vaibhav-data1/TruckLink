@@ -2,8 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import './App.css'
+import { getTrackingStatus, startLiveTracking, startLocationPolling, TRACKING_INTERVAL_MS } from './tracking.js'
+import { DEMO_BOOKING, DEMO_ROUTE, demoLocationAt } from './demoTracking.js'
 
 const API = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+const DEMO_TRACKING_ENABLED = !import.meta.env.PROD && import.meta.env.VITE_DEMO_TRACKING === 'true'
+const CURRENT_YEAR = new Date().getFullYear()
+const CURRENT_HOUR = new Date().getHours()
 const RATE = 20
 const FACTOR = { mini: 1, pickup: 1.15, truck: 1.35, heavy: 1.7 }
 const LABEL = {
@@ -14,7 +19,7 @@ const LABEL = {
 
 async function api(path, { token, ...options } = {}) {
   const headers = { ...(options.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }), ...options.headers }
-  if (token) headers.Authorization = `******
+  if (token) headers.Authorization = `Bearer ${token}`
   const response = await fetch(`${API}${path}`, { ...options, headers })
   if (!response.ok) {
     const body = await response.json().catch(() => ({}))
@@ -23,19 +28,74 @@ async function api(path, { token, ...options } = {}) {
   return response.status === 204 ? null : response.json()
 }
 
-function MapView({ point }) {
+function MapView({ point, route = [], follow = false, recenterTick = 0 }) {
   const ref = useRef(null)
+  const mapRef = useRef(null)
+  const markerRef = useRef(null)
+  const routeRef = useRef(null)
+  const animationRef = useRef(null)
+
   useEffect(() => {
-    if (!point || !ref.current) return undefined
-    const map = L.map(ref.current, { scrollWheelZoom: false }).setView([point.latitude, point.longitude], 12)
+    if (!ref.current) return undefined
+    const map = L.map(ref.current, { scrollWheelZoom: false }).setView([22.9734, 78.6569], 5)
+    mapRef.current = map
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution: '&copy; OpenStreetMap contributors', maxZoom: 19,
     }).addTo(map)
-    L.marker([point.latitude, point.longitude]).addTo(map).bindPopup('Latest shared truck location')
-    return () => map.remove()
-  }, [point?.latitude, point?.longitude])
-  return point ? <div ref={ref} className="map" aria-label="Map showing the latest truck location" /> :
-    <div className="map-empty">The map appears when your driver shares a GPS location.</div>
+    routeRef.current = L.polyline([], { color: '#147c68', weight: 5, opacity: 0.75 }).addTo(map)
+    return () => {
+      if (animationRef.current) cancelAnimationFrame(animationRef.current)
+      markerRef.current = null
+      routeRef.current = null
+      mapRef.current?.remove()
+      mapRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map) return
+    routeRef.current?.setLatLngs(route.map((item) => [item.latitude, item.longitude]))
+    if (!point) return
+    const destination = L.latLng(point.latitude, point.longitude)
+    if (!markerRef.current) {
+      markerRef.current = L.marker(destination, {
+        icon: L.divIcon({ className: 'truck-marker-shell', html: '<span aria-hidden="true">▰</span>', iconSize: [36, 36], iconAnchor: [18, 18] }),
+      }).addTo(map).bindPopup('Latest shared truck location')
+      map.setView(destination, 12)
+      return
+    }
+
+    if (animationRef.current) cancelAnimationFrame(animationRef.current)
+    const marker = markerRef.current
+    const origin = marker.getLatLng()
+    const started = performance.now()
+    const duration = 1800
+    const animate = (now) => {
+      const progress = Math.min((now - started) / duration, 1)
+      const eased = 1 - ((1 - progress) ** 3)
+      const position = L.latLng(
+        origin.lat + ((destination.lat - origin.lat) * eased),
+        origin.lng + ((destination.lng - origin.lng) * eased),
+      )
+      marker.setLatLng(position)
+      if (follow) map.panTo(position, { animate: false })
+      if (progress < 1) animationRef.current = requestAnimationFrame(animate)
+      else animationRef.current = null
+    }
+    animationRef.current = requestAnimationFrame(animate)
+  }, [point, route, follow])
+
+  useEffect(() => {
+    if (recenterTick && point && mapRef.current) {
+      mapRef.current.setView([point.latitude, point.longitude], Math.max(mapRef.current.getZoom(), 12))
+    }
+  }, [recenterTick, point])
+
+  return <div className="map-frame">
+    <div ref={ref} className="map" aria-label="Map showing the truck and travelled route" />
+    {!point && <div className="map-empty">Waiting for the driver’s first GPS update.</div>}
+  </div>
 }
 
 function openDocsDb() {
@@ -55,13 +115,20 @@ function App() {
   const [bookings, setBookings] = useState([])
   const [selected, setSelected] = useState(null)
   const [profile, setProfile] = useState(null)
-  const [location, setLocation] = useState(null)
-  const [documents, setDocuments] = useState([])
+  const [locationData, setLocationData] = useState(null)
+  const [routePoints, setRoutePoints] = useState([])
+  const [followTruck, setFollowTruck] = useState(true)
+  const [documentState, setDocumentState] = useState({ bookingId: null, documents: [] })
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const [online, setOnline] = useState(navigator.onLine)
   const [installPrompt, setInstallPrompt] = useState(null)
   const token = session?.token
+  const selectedBookingId = selected?.id
+  const selectedStatus = selected?.status
+  const selectedTrackingNumber = selected?.tracking_number
+  const selectedConsent = selected?.location_sharing_consent
+  const userRole = session?.user.role
 
   const say = (text) => { setNotice(text); setError('') }
   const problem = (text) => { setError(text); setNotice('') }
@@ -70,9 +137,9 @@ function App() {
     try {
       const rows = await api('/api/bookings', { token })
       setBookings(rows)
-      if (selected) setSelected(rows.find((row) => row.id === selected.id) || selected)
+      setSelected((current) => current ? (rows.find((row) => row.id === current.id) || current) : current)
     } catch (issue) { problem(issue.message) }
-  }, [token, selected?.id])
+  }, [token])
 
   useEffect(() => {
     const network = () => setOnline(navigator.onLine)
@@ -93,16 +160,106 @@ function App() {
     api('/api/auth/me', { token }).then(setProfile).catch((issue) => problem(issue.message))
   }, [token])
   useEffect(() => {
-    if (!selected || !token) return
-    api(`/api/bookings/${selected.id}/location`, { token }).then((result) => setLocation(result.location)).catch(() => setLocation(null))
-    api(`/api/bookings/${selected.id}/documents`, { token }).then(setDocuments).catch(() => setDocuments([]))
-  }, [selected?.id, token])
+    if (!selectedBookingId || !token) return undefined
+    let active = true
+    const mergeRoute = (incoming) => setRoutePoints((previous) => {
+      const points = new Map(previous.map((point) => [`${point.booking_id}:${point.id}`, point]))
+      incoming.forEach((point) => points.set(`${point.booking_id}:${point.id}`, point))
+      return [...points.values()].slice(-500)
+    })
+    api(`/api/bookings/${selectedBookingId}/documents`, { token })
+      .then((rows) => { if (active) setDocumentState({ bookingId: selectedBookingId, documents: rows }) })
+      .catch((issue) => { if (active) problem(issue.message) })
+
+    const canTrack = ['in_transit', 'delivered', 'completed', 'cancelled'].includes(selectedStatus)
+    if (!canTrack) {
+      return () => { active = false }
+    }
+    api(`/api/bookings/${selectedBookingId}/location/history?limit=500`, { token })
+      .then((result) => {
+        if (active) mergeRoute(result.locations.map((point) => ({ ...point, booking_id: selectedBookingId })))
+      })
+      .catch((issue) => { if (active) problem(issue.message) })
+    const stopPolling = userRole === 'customer'
+      ? startLocationPolling({
+        fetchLatest: (signal) => api(`/api/bookings/${selectedBookingId}/location`, { token, signal }),
+        onUpdate: (result) => {
+          setLocationData({
+            booking_id: selectedBookingId,
+            ...result,
+            clock_offset_ms: result.server_time ? Date.parse(result.server_time) - Date.now() : 0,
+          })
+          if (result.location) mergeRoute([{
+            ...result.location,
+            recorded_at: result.recorded_at,
+            booking_id: selectedBookingId,
+          }])
+        },
+        onError: (issue) => { if (active) problem(issue.message) },
+        repeat: selectedStatus === 'in_transit',
+      })
+      : undefined
+    return () => {
+      active = false
+      stopPolling?.()
+    }
+  }, [selectedBookingId, selectedStatus, token, userRole])
+
+  useEffect(() => {
+    if (
+      !token ||
+      userRole !== 'driver' ||
+      selectedStatus !== 'in_transit' ||
+      !selectedConsent
+    ) return undefined
+    try {
+      return startLiveTracking({
+        send: (point, signal) => api(`/api/bookings/${selectedBookingId}/location`, {
+          token, method: 'POST', body: JSON.stringify(point), signal,
+        }),
+        onLocation: (result) => {
+          setLocationData({
+            booking_id: selectedBookingId,
+            tracking_number: selectedTrackingNumber,
+            status: result.status,
+            stale: false,
+            age_seconds: 0,
+            location: result.location,
+            recorded_at: result.recorded_at,
+            server_time: result.server_time,
+            clock_offset_ms: result.server_time ? Date.parse(result.server_time) - Date.now() : 0,
+          })
+          setRoutePoints((previous) => {
+            const points = new Map(previous.map((item) => [`${item.booking_id}:${item.id}`, item]))
+            const point = { ...result.location, recorded_at: result.recorded_at, booking_id: selectedBookingId }
+            points.set(`${selectedBookingId}:${point.id}`, point)
+            return [...points.values()].slice(-500)
+          })
+        },
+        onError: (issue) => problem(issue.message),
+      })
+    } catch (issue) {
+      problem(issue.message)
+      return undefined
+    }
+  }, [token, userRole, selectedBookingId, selectedStatus, selectedConsent, selectedTrackingNumber])
 
   const active = useMemo(() => bookings.filter((b) => !['completed', 'cancelled'].includes(b.status)), [bookings])
   const complete = useMemo(() => bookings.filter((b) => b.status === 'completed'), [bookings])
   const available = useMemo(() => bookings.filter((b) => b.status === 'open'), [bookings])
   const estimate = (km, type) => Math.max(500, Math.round(Number(km || 0) * RATE * FACTOR[type || 'truck']))
   const selectBooking = (booking) => { setSelected(booking); setPage('booking') }
+
+  async function lookupTracking(event) {
+    event.preventDefault()
+    const trackingNumber = new FormData(event.currentTarget).get('tracking_number')
+    try {
+      const booking = await api(`/api/tracking/${encodeURIComponent(trackingNumber.trim())}`, { token })
+      setSelected(booking)
+      setPage('booking')
+      event.currentTarget.reset()
+    } catch (issue) { problem(issue.message) }
+  }
 
   async function authenticate(event) {
     event.preventDefault()
@@ -165,17 +322,16 @@ function App() {
     if (result?.demo_code) navigator.clipboard?.writeText(result.demo_code).catch(() => {})
   }
 
-  async function shareLocation(booking) {
-    if (!navigator.geolocation) { problem('This device does not support GPS location sharing.'); return }
-    say('Waiting for GPS permission…')
-    navigator.geolocation.getCurrentPosition(async (position) => {
-      const point = { latitude: position.coords.latitude, longitude: position.coords.longitude }
-      const result = await perform(`/api/bookings/${booking.id}/location`, { method: 'POST', body: JSON.stringify(point) }, 'Location shared with the customer.')
-      if (result) setLocation(point)
-    }, (issue) => problem(issue.code === 1
-      ? 'Location permission was denied. Allow location access in your browser settings.'
-      : 'GPS is unavailable. Try again outdoors with location enabled.'),
-    { enableHighAccuracy: true, timeout: 12000, maximumAge: 30000 })
+  async function setLocationConsent(booking, consent) {
+    if (consent && !window.isSecureContext && location.hostname !== 'localhost') {
+      problem('Live GPS requires HTTPS. Open TruckLink on a secure connection.')
+      return
+    }
+    const result = await perform(`/api/bookings/${booking.id}/location/consent`, {
+      method: 'POST',
+      body: JSON.stringify({ consent }),
+    }, consent ? 'Location consent saved. GPS updates will begin automatically.' : 'Location sharing stopped.')
+    if (result) setSelected(await api(`/api/bookings/${booking.id}`, { token }))
   }
 
   async function upload(event) {
@@ -193,7 +349,7 @@ function App() {
 
   async function saveOffline(doc) {
     try {
-      const response = await fetch(`${API}/api/documents/${doc.id}`, { headers: { Authorization: `****** } })
+      const response = await fetch(`${API}/api/documents/${doc.id}`, { headers: { Authorization: `Bearer ${token}` } })
       if (!response.ok) throw new Error('Could not download the document.')
       const db = await openDocsDb()
       const tx = db.transaction('documents', 'readwrite')
@@ -236,12 +392,20 @@ function App() {
   }
 
   function signOut() {
+    if (selected?.status === 'in_transit' && selected.location_sharing_consent && token) {
+      void api(`/api/bookings/${selected.id}/location/consent`, {
+        token, method: 'POST', body: JSON.stringify({ consent: false }), keepalive: true,
+      }).catch((issue) => console.error('Could not revoke location consent during sign out:', issue))
+    }
     localStorage.removeItem('trucklink-session')
     setSession(null); setSelected(null); setPage('home')
     say('Signed out. Offline documents remain saved on this device.')
   }
 
   const current = selected ? (bookings.find((b) => b.id === selected.id) || selected) : null
+  const currentLocationData = current && locationData?.booking_id === current.id ? locationData : null
+  const currentRoute = routePoints.filter((point) => point.booking_id === current?.id)
+  const documents = documentState.bookingId === current?.id ? documentState.documents : []
   const nav = session ? [
     ['dashboard', 'Home', '⌂'],
     [session.user.role === 'customer' ? 'create' : 'market', session.user.role === 'customer' ? 'Book a truck' : 'Find loads', '+'],
@@ -265,11 +429,12 @@ function App() {
         <div className="sidebar-bottom"><button className="nav-item" onClick={() => setPage('help')}><span>?</span>Help & guidance</button><button className="nav-item" onClick={showOfflineDocs}><span>↓</span>Offline documents</button><button className="nav-item" onClick={signOut}><span>↪</span>Sign out</button><p>Demo payments only — no real money is moved.</p></div>
       </aside>
       <main className="content">
-        {page === 'dashboard' && <Dashboard user={session.user} active={active} complete={complete} setPage={setPage} select={selectBooking} />}
+        {page === 'dashboard' && <Dashboard user={session.user} active={active} complete={complete} setPage={setPage} select={selectBooking} lookup={lookupTracking} demoEnabled={DEMO_TRACKING_ENABLED} />}
         {page === 'create' && <CreateBooking onSubmit={createBooking} estimate={estimate} />}
         {page === 'market' && <Marketplace jobs={available} onAccept={accept} onSelect={selectBooking} />}
         {page === 'history' && <History bookings={bookings} onSelect={selectBooking} />}
-        {page === 'booking' && current && <BookingDetail booking={current} role={session.user.role} location={location} documents={documents} issueCode={issueCode} verify={verify} perform={perform} shareLocation={shareLocation} onUpload={upload} saveOffline={saveOffline} />}
+        {page === 'booking' && current && <BookingDetail booking={current} role={session.user.role} locationData={currentLocationData} route={currentRoute} follow={followTruck} setFollow={setFollowTruck} documents={documents} issueCode={issueCode} verify={verify} perform={perform} setLocationConsent={setLocationConsent} onUpload={upload} saveOffline={saveOffline} />}
+        {page === 'demo' && DEMO_TRACKING_ENABLED && <DemoTracking onBack={() => setPage('dashboard')} />}
         {page === 'profile' && profile && <Profile profile={profile} onSave={saveProfile} />}
         {page === 'help' && <Help />}
       </main>
@@ -284,7 +449,7 @@ function Landing({ setPage, showOfflineDocs }) {
       <div className="hero-art" aria-hidden="true"><div className="route-line"><i /><i /><i /></div><div className="route-card origin"><small>FROM</small><strong>Goods ready</strong><span>Pickup location</span></div><div className="truck-illustration"><div className="truck-box" /><div className="truck-cab" /><i /><i /></div><div className="route-card destination"><small>TO</small><strong>On its way</strong><span>Delivery destination</span></div><div className="art-note"><b>₹</b><span><strong>Fare upfront</strong><small>No surprises</small></span></div></div>
     </section>
     <section className="how"><div><span className="eyebrow">HOW TRUCKLINK WORKS</span><h2>Three steps. One smooth trip.</h2></div><div className="steps"><article><b>01</b><h3>Share your load</h3><p>Tell us where it starts, where it goes and what you’re moving.</p></article><article><b>02</b><h3>Match with a driver</h3><p>Drivers see the fare and trip details before accepting.</p></article><article><b>03</b><h3>Track and verify</h3><p>Follow the trip and confirm pickup and delivery with a demo OTP.</p></article></div></section>
-    <footer><span>TruckLink © {new Date().getFullYear()}</span><button onClick={showOfflineDocs}>Saved offline PDFs</button><span>Academic demo · No real payment transfers</span></footer>
+    <footer><span>TruckLink © {CURRENT_YEAR}</span><button onClick={showOfflineDocs}>Saved offline PDFs</button><span>Academic demo · No real payment transfers</span></footer>
   </main>
 }
 
@@ -298,10 +463,12 @@ function Auth({ page, setPage, onSubmit }) {
   </section></main>
 }
 
-function Dashboard({ user, active, complete, setPage, select }) {
+function Dashboard({ user, active, complete, setPage, select, lookup, demoEnabled }) {
   const total = complete.reduce((sum, item) => sum + item.fare, 0)
-  return <div className="page-wrap"><div className="page-heading"><div><span className="eyebrow">YOUR TRUCKLINK</span><h1>{new Date().getHours() < 12 ? 'Good morning' : 'Good day'}, {user.name.split(' ')[0]}.</h1><p>{user.role === 'customer' ? 'Let’s get your next delivery moving.' : 'Your next load is just around the corner.'}</p></div><span className="heading-avatar">{user.name[0]}</span></div>
+  return <div className="page-wrap"><div className="page-heading"><div><span className="eyebrow">YOUR TRUCKLINK</span><h1>{CURRENT_HOUR < 12 ? 'Good morning' : 'Good day'}, {user.name.split(' ')[0]}.</h1><p>{user.role === 'customer' ? 'Let’s get your next delivery moving.' : 'Your next load is just around the corner.'}</p></div><span className="heading-avatar">{user.name[0]}</span></div>
     <div className="stats"><article><span>Active trips</span><strong>{active.length}</strong><small>Bookings in progress</small></article><article><span>Completed</span><strong>{complete.length}</strong><small>Trips done so far</small></article><article><span>{user.role === 'customer' ? 'Trip spending' : 'Demo earnings'}</span><strong>₹{total.toLocaleString('en-IN')}</strong><small>Completed trips only</small></article></div>
+    <section className="tracking-lookup panel"><div><span className="eyebrow">PRIVATE TRACKING LOOKUP</span><h2>Find a trip by tracking number</h2><p>Sign in as the booking customer or assigned driver to view its location.</p></div><form onSubmit={lookup}><label className="sr-only" htmlFor="tracking-number">Tracking number</label><input id="tracking-number" name="tracking_number" required placeholder={`TL-${CURRENT_YEAR}-XXXXXXXX`} /><button className="button button-primary">Open trip</button></form></section>
+    {demoEnabled && <div className="demo-mode-card"><div><span className="demo-label">DEMO TRACKING</span><h3>Practice live tracking without a moving truck</h3><p>Uses a fixed simulated route and never writes GPS data to a real booking.</p></div><button className="button button-outline" onClick={() => setPage('demo')}>Open demo route →</button></div>}
     <div className="section-heading"><div><h2>{active.length ? 'Your active trips' : 'Ready when you are'}</h2><p>{active.length ? 'Choose a trip to see its details and next steps.' : 'Get started with your next freight trip.'}</p></div><button className="text-button" onClick={() => setPage(user.role === 'customer' ? 'create' : 'market')}>{user.role === 'customer' ? 'Book a truck' : 'Find loads'} →</button></div>
     {active.length ? <BookingList bookings={active.slice(0, 4)} onSelect={select} /> : <div className="empty-card"><div className="empty-symbol">{user.role === 'customer' ? '↗' : '⇄'}</div><h3>{user.role === 'customer' ? 'Move goods with confidence' : 'Find a load that fits your truck'}</h3><p>{user.role === 'customer' ? 'Set pickup, destination and cargo details. See an estimated fare before posting.' : 'Compare distance, cargo weight and estimated fare before accepting.'}</p><button className="button button-primary" onClick={() => setPage(user.role === 'customer' ? 'create' : 'market')}>{user.role === 'customer' ? 'Create a transport request' : 'Browse available loads'} <span>→</span></button></div>}
   </div>
@@ -331,16 +498,31 @@ function History({ bookings, onSelect }) {
 }
 
 function BookingList({ bookings, onSelect }) {
-  return <div className="booking-list">{bookings.map((b) => <button key={b.id} className="booking-row" onClick={() => onSelect(b)}><span className="booking-icon">{b.status === 'completed' ? '✓' : '↗'}</span><span className="booking-route"><strong>{b.pickup} <i>→</i> {b.destination}</strong><small>{b.goods_type} · {b.distance_km} km · {b.weight_kg.toLocaleString('en-IN')} kg</small></span><span className="booking-status"><strong>₹{b.fare.toLocaleString('en-IN')}</strong><small>{LABEL[b.status]}</small></span><span>›</span></button>)}</div>
+  return <div className="booking-list">{bookings.map((b) => <button key={b.id} className="booking-row" onClick={() => onSelect(b)}><span className="booking-icon">{b.status === 'completed' ? '✓' : '↗'}</span><span className="booking-route"><strong>{b.pickup} <i>→</i> {b.destination}</strong><small>{b.goods_type} · {b.distance_km} km · {b.weight_kg.toLocaleString('en-IN')} kg · {b.tracking_number}</small></span><span className="booking-status"><strong>₹{b.fare.toLocaleString('en-IN')}</strong><small>{LABEL[b.status]}</small></span><span>›</span></button>)}</div>
 }
 
 function RouteText({ booking }) {
   return <div className="route-text"><div><i className="pickup-dot" /><span><small>PICKUP</small><strong>{booking.pickup}</strong></span></div><div><i className="destination-dot" /><span><small>DROP-OFF</small><strong>{booking.destination}</strong></span></div></div>
 }
 
-function BookingDetail({ booking, role, location, documents, issueCode, verify, perform, shareLocation, onUpload, saveOffline }) {
+function BookingDetail({
+  booking, role, locationData, route, follow, setFollow, documents, issueCode, verify, perform, setLocationConsent, onUpload, saveOffline,
+}) {
   const customer = role === 'customer'
+  const [now, setNow] = useState(() => Date.now())
+  const [recenterTick, setRecenterTick] = useState(0)
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [])
+  const point = locationData?.location
+  const status = locationData
+    ? getTrackingStatus(booking.status, locationData.recorded_at, now + (locationData.clock_offset_ms || 0))
+    : getTrackingStatus(booking.status, null, now)
+  const statusClass = status.toLowerCase().replaceAll(' ', '-')
+  const timestamp = locationData?.recorded_at
   return <div className="page-wrap"><button className="back-link" onClick={() => history.back()}>← Back to trips</button><div className="page-heading"><div><span className="eyebrow">BOOKING TL-{String(booking.id).padStart(4, '0')}</span><h1>{booking.pickup} <i>→</i> {booking.destination}</h1><p>{booking.goods_type} · {booking.weight_kg.toLocaleString('en-IN')} kg · {booking.distance_km} km estimated</p></div><span className="status-tag">{LABEL[booking.status]}</span></div>
+    <div className="tracking-number-card"><span>TRACKING NUMBER</span><strong>{booking.tracking_number}</strong><small>Share this number only with the customer or assigned driver.</small></div>
     <div className="detail-grid"><section className="panel"><div className="section-heading"><div><h2>Trip progress</h2><p>Both sides confirm important trip steps.</p></div></div>
       <ol className="progress">{[['accepted', 'Driver accepts'], ['loading_verified', 'Loading verified'], ['in_transit', 'Trip in progress'], ['completed', 'Delivery verified']].map(([key, label], index) => {
         const order = ['open', 'accepted', 'awaiting_loading', 'loading_verified', 'in_transit', 'delivered', 'completed']
@@ -352,7 +534,7 @@ function BookingDetail({ booking, role, location, documents, issueCode, verify, 
         {customer && booking.status === 'in_transit' && <button className="button button-primary" onClick={() => issueCode('delivery')}>Create delivery verification code</button>}
         {!customer && ['awaiting_loading', 'delivered'].includes(booking.status) && <form className="otp-form" onSubmit={(e) => verify(e, booking, booking.status === 'delivered' ? 'delivery' : 'start')}><label>{booking.status === 'delivered' ? 'Delivery code from customer' : 'Loading code from customer'}<input name="code" inputMode="numeric" pattern="[0-9]{6}" maxLength="6" required placeholder="6-digit demo code" /></label><button className="button button-primary">Verify code</button></form>}
         {!customer && booking.status === 'loading_verified' && <button className="button button-primary" onClick={() => perform(`/api/bookings/${booking.id}/status?status=in_transit`, { method: 'PATCH' }, 'Trip started. Share GPS during the trip.')}>Start trip</button>}
-        {!customer && booking.status === 'in_transit' && <button className="button button-outline" onClick={() => shareLocation(booking)}>Share my current location</button>}
+        {!customer && booking.status === 'in_transit' && <div className="consent-box"><p>Live GPS shares your device location with this booking’s customer every 3 seconds while this trip is active.</p><button className={`button ${booking.location_sharing_consent ? 'button-danger' : 'button-primary'}`} onClick={() => setLocationConsent(booking, !booking.location_sharing_consent)}>{booking.location_sharing_consent ? 'Stop sharing my location' : 'Consent & start live tracking'}</button></div>}
         {customer && booking.status === 'open' && <button className="button button-danger" onClick={() => perform(`/api/bookings/${booking.id}/status?status=cancelled`, { method: 'PATCH' }, 'Booking cancelled.')}>Cancel request</button>}
         {customer && !['completed', 'cancelled'].includes(booking.status) && <p className="fine-print">Ask your driver to enter the code. Codes are demo-only; no SMS is sent.</p>}
         {booking.status === 'completed' && <div className="success">Trip complete. Thank you for using TruckLink!</div>}
@@ -363,11 +545,50 @@ function BookingDetail({ booking, role, location, documents, issueCode, verify, 
       {customer && booking.status === 'completed' && booking.balance > 0 && <button className="button button-primary button-wide" onClick={() => perform(`/api/bookings/${booking.id}/payment?kind=settlement`, { method: 'POST' }, 'Demo settlement recorded. No money was transferred.')}>Simulate final settlement</button>}
       <div className="demo-label">ACADEMIC DEMO · NO MONEY TRANSFERRED</div>
     </section>
-    {!['open', 'cancelled'].includes(booking.status) && <section className="panel map-panel"><div className="section-heading"><div><h2>Live location</h2><p>{location ? 'Latest GPS update from the driver.' : 'Location appears after your driver shares it.'}</p></div><span className={`share-state ${location ? 'on' : ''}`}>{location ? 'Location received' : 'Not sharing'}</span></div><MapView point={location} /><p className="fine-print">GPS is shared only on an active trip. If it’s missing, check location permission and internet connection.</p></section>}
+    {!['open', 'cancelled'].includes(booking.status) && <section className="panel map-panel">
+      <div className="section-heading"><div><span className="eyebrow">LIVE TRIP VIEW</span><h2>Truck tracking</h2><p>{booking.pickup} <span aria-hidden="true">→</span> {booking.destination}</p></div><span className={`tracking-status status-${statusClass}`}><i />{status}</span></div>
+      <div className="map-controls"><label><input type="checkbox" checked={follow} onChange={(event) => setFollow(event.target.checked)} /> Follow truck</label><button className="button button-outline button-small" disabled={!point} onClick={() => setRecenterTick((value) => value + 1)}>Recenter</button></div>
+      <MapView point={point} route={route} follow={follow} recenterTick={recenterTick} />
+      <div className="tracking-facts">
+        <div><small>{status === 'LIVE' ? 'CURRENT COORDINATES' : 'LAST KNOWN COORDINATES'}</small><strong>{point ? `${point.latitude.toFixed(5)}, ${point.longitude.toFixed(5)}` : 'Waiting for the driver’s first GPS update'}</strong></div>
+        <div><small>LAST UPDATED</small><strong>{timestamp ? new Date(timestamp).toLocaleString() : 'No GPS update yet'}</strong></div>
+        <div><small>GPS ACCURACY</small><strong>{point?.accuracy == null ? 'Not provided' : `±${Math.round(point.accuracy)} m`}</strong></div>
+      </div>
+      {status === 'DELAYED' && <p className="tracking-warning">GPS update is delayed. The map shows the last known position, not a current location.</p>}
+      {status === 'OFFLINE' && <p className="tracking-warning">No GPS update in over 30 seconds. The map shows the last known position, not a current location.</p>}
+      {!customer && booking.status === 'in_transit' && !booking.location_sharing_consent && <p className="fine-print">Automatic GPS updates are off until you provide consent. Your trip and booking continue normally.</p>}
+      <p className="fine-print">Location access requires HTTPS (localhost is allowed). Browser backgrounding and battery-saving modes may pause GPS updates.</p>
+    </section>}
     {booking.status !== 'cancelled' && <section className="panel"><div className="section-heading"><div><h2>Trip documents</h2><p>Upload a PDF and save it on this device for offline access.</p></div></div><form className="upload-row" onSubmit={onUpload}><input name="file" type="file" accept="application/pdf,.pdf" required /><button className="button button-outline">Upload PDF</button></form>
       {documents.map((doc) => <div className="document-row" key={doc.id}><strong>▤ &nbsp;{doc.filename}</strong><button className="text-button" onClick={() => saveOffline(doc)}>Save offline ↓</button><a href={`${API}${doc.download_url}`} target="_blank" rel="noreferrer">Open</a></div>)}
     </section>}
     </div></div>
+}
+
+function DemoTracking({ onBack }) {
+    const [step, setStep] = useState(0)
+    const [now, setNow] = useState(() => new Date().toISOString())
+    useEffect(() => {
+      const timer = setInterval(() => {
+        setStep((current) => Math.min(current + 1, DEMO_ROUTE.length - 1))
+        setNow(new Date().toISOString())
+      }, TRACKING_INTERVAL_MS)
+      return () => clearInterval(timer)
+    }, [])
+    const points = DEMO_ROUTE.slice(0, step + 1).map((item, index) => ({ ...item, id: index + 1 }))
+    const point = demoLocationAt(step)
+    const status = step === DEMO_ROUTE.length - 1 ? 'TRIP COMPLETED' : getTrackingStatus('in_transit', now)
+    return <div className="page-wrap">
+      <button className="back-link" onClick={onBack}>← Back to dashboard</button>
+      <div className="page-heading"><div><span className="eyebrow">DEMO TRACKING · SIMULATED ROUTE</span><h1>Watch a sample trip move.</h1><p>This isolated demo booking uses a fixed sample route; it does not access GPS or update a real freight booking.</p></div><span className={`tracking-status status-${status.toLowerCase().replaceAll(' ', '-')}`}><i />{status}</span></div>
+      <div className="tracking-number-card"><span>DEMO BOOKING TRACKING NUMBER</span><strong>{DEMO_BOOKING.tracking_number}</strong><small>Separate from real booking records and real GPS location history.</small></div>
+      <section className="panel map-panel">
+        <div className="section-heading"><div><h2>{DEMO_BOOKING.pickup} → {DEMO_BOOKING.destination} sample route</h2><p>Simulated location advances every 3 seconds.</p></div><span className="demo-label">DEMO TRACKING</span></div>
+        <MapView point={point} route={points} follow />
+        <div className="tracking-facts"><div><small>SIMULATED COORDINATES</small><strong>{point.latitude.toFixed(5)}, {point.longitude.toFixed(5)}</strong></div><div><small>LAST UPDATED</small><strong>{new Date(now).toLocaleString()}</strong></div><div><small>GPS ACCURACY</small><strong>±8 m · simulated</strong></div></div>
+        <p className="tracking-warning">DEMO ONLY. These coordinates are illustrative and are never submitted to the real GPS endpoint.</p>
+      </section>
+    </div>
 }
 
 function Profile({ profile, onSave }) {
@@ -375,7 +596,7 @@ function Profile({ profile, onSave }) {
 }
 
 function Help() {
-  return <div className="page-wrap narrow"><div className="page-heading"><div><span className="eyebrow">HERE TO HELP</span><h1>Simple trip guidance</h1><p>TruckLink is an academic prototype, built to make freight steps clear.</p></div></div><div className="help-list"><article><b>01</b><div><h3>Fares are estimates</h3><p>Fares use estimated distance × ₹20/km, a vehicle type multiplier and ₹500 minimum. This is not a binding quote.</p></div></article><article><b>02</b><div><h3>Demo verification codes</h3><p>Customers create a code on the trip screen and share it with their driver. No SMS messages are sent.</p></div></article><article><b>03</b><div><h3>Payments are simulated</h3><p>Payment buttons record a demo deposit or settlement. No bank, card or wallet is charged.</p></div></article><article><b>04</b><div><h3>Location sharing</h3><p>Drivers share their current GPS location manually during active trips. Location is never tracked outside a trip.</p></div></article><article><b>05</b><div><h3>Offline PDFs</h3><p>Save a booking document offline to access it from this device without a network connection.</p></div></article></div></div>
+  return <div className="page-wrap narrow"><div className="page-heading"><div><span className="eyebrow">HERE TO HELP</span><h1>Simple trip guidance</h1><p>TruckLink is an academic prototype, built to make freight steps clear.</p></div></div><div className="help-list"><article><b>01</b><div><h3>Fares are estimates</h3><p>Fares use estimated distance × ₹20/km, a vehicle type multiplier and ₹500 minimum. This is not a binding quote.</p></div></article><article><b>02</b><div><h3>Demo verification codes</h3><p>Customers create a code on the trip screen and share it with their driver. No SMS messages are sent.</p></div></article><article><b>03</b><div><h3>Payments are simulated</h3><p>Payment buttons record a demo deposit or settlement. No bank, card or wallet is charged.</p></div></article><article><b>04</b><div><h3>Live location sharing</h3><p>After explicit consent, the assigned driver’s browser shares actual device GPS every 3 seconds during an active trip. Sharing can be stopped at any time and is never enabled outside an active trip.</p></div></article><article><b>05</b><div><h3>Offline PDFs</h3><p>Save a booking document offline to access it from this device without a network connection.</p></div></article></div></div>
 }
 
 export default App
