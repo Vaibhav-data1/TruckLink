@@ -24,6 +24,9 @@ class V2ApiTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.addCleanup(engine.dispose)
         self.addCleanup(main.app.dependency_overrides.clear)
+        patcher = patch.object(main, "DOCUMENT_DIR", main.Path(self.tmp.name) / "uploads")
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def register(self, role, name):
         response = self.client.post("/api/auth/register", json={"name": name, "email": name + "@example.com", "phone": "9876543210", "password": "test-password", "role": role, "capacity_kg": 5000})
@@ -56,3 +59,36 @@ class V2ApiTests(unittest.TestCase):
         self.assertEqual(self.client.get(base+"/delivery-proof",headers=outsider).status_code,404)
         self.assertEqual(self.client.post(base+"/disputes",headers=driver,json={"reason":"Test dispute record"}).status_code,201)
         self.assertEqual(self.client.get(base+"/disputes",headers=owner).json(),[])
+
+
+    def test_local_otp_and_admin_authorization(self):
+        owner = self.register("customer", "owner")
+        self.assertEqual(self.client.get("/api/admin/review", headers=owner).status_code,403)
+        with patch.dict(os.environ, {"ENABLE_LOCAL_LOGIN_OTP":"true"}):
+            for identifier in ("owner@example.com","9876543210"):
+                challenge = self.client.post("/api/auth/demo-otp/request",json={"identifier":identifier,"password":"test-password"})
+                self.assertEqual(challenge.status_code,200,challenge.text)
+                data = challenge.json()
+                payload = {"challenge_id":data["challenge_id"],"code":data["demo_code"]}
+                self.assertEqual(self.client.post("/api/auth/demo-otp/verify",json=payload).status_code,200)
+                self.assertEqual(self.client.post("/api/auth/demo-otp/verify",json=payload).status_code,401)
+        uid = self.client.get("/api/auth/me",headers=owner).json()["id"]
+        with patch.dict(os.environ, {"TRUCKLINK_ADMIN_USER_IDS":str(uid),"TRUCKLINK_ADMIN_EMAILS":"owner@example.com"}):
+            self.assertEqual(self.client.get("/api/admin/review",headers=owner).status_code,200)
+
+    def test_auto_advance_and_uncertain_distance_requires_review(self):
+        owner = self.register("customer", "owner")
+        driver = self.register("driver", "driver")
+        response = self.client.post("/api/bookings",headers=owner,json={"pickup":"Dabra","destination":"Gwalior","goods_type":"Boxes","weight_kg":500,"distance_km":120})
+        base = "/api/bookings/"+str(response.json()["id"])
+        self.assertEqual(self.client.post(base+"/accept",headers=driver).status_code,200)
+        self.assertEqual(self.client.post(base+"/demo-autopay",headers=owner,json={"enabled":True}).status_code,200)
+        self.assertEqual(self.client.post(base+"/demo-autopay",headers=owner,json={"enabled":True}).status_code,200)
+        self.assertEqual(self.client.get(base,headers=owner).json()["paid"],2700)
+        with patch.object(main,"DEMO_OTP",True):
+            for stage in ("start","delivery"):
+                code = self.client.post(base+"/otp",headers=owner,json={"kind":stage}).json()["demo_code"]
+                response = self.client.post(base+"/verify-otp",headers=driver,json={"kind":stage,"code":code})
+                self.assertEqual(response.status_code,200,response.text)
+        self.assertTrue(self.client.get(base+"/demo-autopay",headers=owner).json()["review_required"])
+        self.assertEqual(len(self.client.get(base+"/documents",headers=owner).json()),2)
