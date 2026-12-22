@@ -1,3 +1,4 @@
+from .trip_math import distance_metres, staged_fare
 import base64
 import hashlib
 import hmac
@@ -81,6 +82,8 @@ class FreightRequest(Base):
     otp_expires_at: Mapped[datetime | None] = mapped_column(nullable=True)
     tracking_number: Mapped[str] = mapped_column(String(24), nullable=False, default=generate_tracking_number)
     location_sharing_consent: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    ended_at: Mapped[datetime | None] = mapped_column(nullable=True)
     created_at: Mapped[datetime] = mapped_column(default=lambda: datetime.now(timezone.utc))
 
 
@@ -128,6 +131,8 @@ def migrate_database(database_engine=engine):
     column_additions = {
         "freight_requests": {
             "tracking_number": "VARCHAR(24)",
+            "started_at": "TIMESTAMP",
+            "ended_at": "TIMESTAMP",
             "location_sharing_consent": "BOOLEAN NOT NULL DEFAULT FALSE",
         },
         "locations": {
@@ -307,6 +312,8 @@ def booking_view(booking: FreightRequest, db: Session) -> dict:
         "customer_id": booking.customer_id,
         "driver_id": booking.driver_id,
         "driver_name": driver.name if driver else None,
+        "started_at": utc_datetime(booking.started_at).isoformat() if booking.started_at else None,
+        "ended_at": utc_datetime(booking.ended_at).isoformat() if booking.ended_at else None,
         "pickup": booking.pickup,
         "destination": booking.destination,
         "goods_type": booking.goods_type,
@@ -511,6 +518,7 @@ def verify_otp(booking_id: int, payload: VerifyOtpInput, user: User = Depends(re
     booking.status = "loading_verified" if payload.kind == "start" else "completed"
     if payload.kind == "delivery":
         booking.driver_id = user.id
+        booking.ended_at = datetime.now(timezone.utc)
         booking.location_sharing_consent = False
     db.commit()
     return booking_view(booking, db)
@@ -530,6 +538,8 @@ def update_status(
     elif user.role != "driver" or booking.driver_id != user.id or booking.status != "loading_verified":
         raise HTTPException(status_code=409, detail="Verify loading before starting this trip")
     booking.status = status
+    if status == "in_transit":
+        booking.started_at = datetime.now(timezone.utc)
     if status == "cancelled":
         booking.location_sharing_consent = False
     db.commit()
@@ -750,3 +760,39 @@ def download_document(document_id: str, user: User = Depends(current_user), db: 
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Document file is not available")
     return FileResponse(path, media_type="application/pdf", filename=document.filename)
+
+
+@app.get("/api/bookings/{booking_id}/trip-meter")
+def trip_meter(booking_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Observed GPS distance only; gaps are not treated as verified mileage."""
+    booking = get_booking(booking_id, db)
+    if not is_booking_participant(booking, user):
+        raise HTTPException(status_code=404, detail="Booking not found")
+    truck = db.scalar(select(Truck).where(Truck.driver_id == booking.driver_id)) if booking.driver_id else None
+    metres = 0.0
+    gaps = 0
+    previous = None
+    for point in db.scalars(select(Location).where(Location.booking_id == booking.id).order_by(Location.id)):
+        if point.accuracy is None or point.accuracy > 50:
+            gaps += 1
+            previous = None
+            continue
+        if previous is not None:
+            seconds = (utc_datetime(point.recorded_at) - utc_datetime(previous.recorded_at)).total_seconds()
+            segment = distance_metres(previous.latitude, previous.longitude, point.latitude, point.longitude)
+            if seconds <= 0 or seconds > 30 or segment / seconds > 45:
+                gaps += 1
+            elif segment >= max(5, (point.accuracy + previous.accuracy) / 2):
+                metres += segment
+            else:
+                continue
+        previous = point
+    elapsed = None
+    if booking.started_at:
+        end = utc_datetime(booking.ended_at) if booking.ended_at else datetime.now(timezone.utc)
+        elapsed = max(0, int((end - utc_datetime(booking.started_at)).total_seconds()))
+    rate = RATE_PER_KM * VEHICLE_MULTIPLIERS[booking.vehicle_type]
+    return {"truck_id": truck.id if truck else None, "observed_km": round(metres / 1000, 3),
+            "elapsed_seconds": elapsed, "gps_gaps": gaps,
+            "fare_preview": staged_fare(booking.distance_km, metres / 1000, rate, MINIMUM_FARE),
+            "billing_authoritative": False, "payment_mode": "preview_only"}
