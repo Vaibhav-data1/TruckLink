@@ -71,6 +71,10 @@ class FreightRequest(Base):
     driver_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     pickup: Mapped[str] = mapped_column(String(200))
     destination: Mapped[str] = mapped_column(String(200))
+    pickup_lat: Mapped[float | None] = mapped_column(Float, nullable=True)
+    pickup_lon: Mapped[float | None] = mapped_column(Float, nullable=True)
+    destination_lat: Mapped[float | None] = mapped_column(Float, nullable=True)
+    destination_lon: Mapped[float | None] = mapped_column(Float, nullable=True)
     goods_type: Mapped[str] = mapped_column(String(100))
     weight_kg: Mapped[float] = mapped_column(Float)
     description: Mapped[str] = mapped_column(Text, default="")
@@ -180,6 +184,8 @@ def migrate_database(database_engine=engine):
         "freight_requests": {
             "tracking_number": "VARCHAR(24)",
             "started_at": "TIMESTAMP",
+            "pickup_lat": "FLOAT", "pickup_lon": "FLOAT",
+            "destination_lat": "FLOAT", "destination_lon": "FLOAT",
             "otp_attempts": "INTEGER NOT NULL DEFAULT 0",
             "ended_at": "TIMESTAMP",
             "location_sharing_consent": "BOOLEAN NOT NULL DEFAULT FALSE",
@@ -323,6 +329,10 @@ class ProfileInput(BaseModel):
 class BookingInput(BaseModel):
     pickup: str = Field(min_length=2, max_length=200)
     destination: str = Field(min_length=2, max_length=200)
+    pickup_lat: float | None = Field(default=None, ge=-90, le=90)
+    pickup_lon: float | None = Field(default=None, ge=-180, le=180)
+    destination_lat: float | None = Field(default=None, ge=-90, le=90)
+    destination_lon: float | None = Field(default=None, ge=-180, le=180)
     goods_type: str = Field(min_length=2, max_length=100)
     weight_kg: float = Field(gt=0, le=100000)
     description: str = Field(default="", max_length=2000)
@@ -372,6 +382,8 @@ def booking_view(booking: FreightRequest, db: Session) -> dict:
         "ended_at": utc_datetime(booking.ended_at).isoformat() if booking.ended_at else None,
         "pickup": booking.pickup,
         "destination": booking.destination,
+        "pickup_lat": booking.pickup_lat, "pickup_lon": booking.pickup_lon,
+        "destination_lat": booking.destination_lat, "destination_lon": booking.destination_lon,
         "goods_type": booking.goods_type,
         "weight_kg": booking.weight_kg,
         "description": booking.description,
@@ -411,7 +423,7 @@ def tracking_status(booking: FreightRequest, location: Location | None, now: dat
         return "TRIP COMPLETED", None
     if not location:
         return "WAITING FOR GPS", None
-    recorded = location.recorded_at
+    recorded = location.captured_at or location.recorded_at
     if recorded.tzinfo is None:
         recorded = recorded.replace(tzinfo=timezone.utc)
     age = max(0.0, ((now or datetime.now(timezone.utc)) - recorded).total_seconds())
@@ -475,11 +487,15 @@ def update_profile(payload: ProfileInput, user: User = Depends(current_user), db
 
 @app.post("/api/bookings", status_code=201)
 def create_booking(payload: BookingInput, user: User = Depends(require_role("customer")), db: Session = Depends(get_db)):
+    if (payload.pickup_lat is None) != (payload.pickup_lon is None) or (payload.destination_lat is None) != (payload.destination_lon is None):
+        raise HTTPException(status_code=422, detail="Provide both latitude and longitude or neither")
     fare = max(MINIMUM_FARE, round(payload.distance_km * RATE_PER_KM * VEHICLE_MULTIPLIERS[payload.vehicle_type]))
     booking = FreightRequest(
         customer_id=user.id,
         pickup=payload.pickup.strip(),
         destination=payload.destination.strip(),
+        pickup_lat=payload.pickup_lat, pickup_lon=payload.pickup_lon,
+        destination_lat=payload.destination_lat, destination_lon=payload.destination_lon,
         goods_type=payload.goods_type.strip(),
         weight_kg=payload.weight_kg,
         description=payload.description.strip(),
@@ -683,7 +699,7 @@ def add_location(booking_id: int, payload: LocationInput, user: User = Depends(r
     status, age = tracking_status(booking, location, now)
     return {
         "id": location.id,
-        "recorded_at": utc_datetime(location.recorded_at).isoformat(),
+        "recorded_at": utc_datetime(location.captured_at or location.recorded_at).isoformat(),
         "server_time": now.isoformat(),
         "status": status,
         "age_seconds": age,
@@ -772,7 +788,7 @@ def location_history(
                 "accuracy": row.accuracy,
                 "speed": row.speed,
                 "heading": row.heading,
-                "recorded_at": utc_datetime(row.recorded_at).isoformat(),
+                "recorded_at": utc_datetime(row.captured_at or row.recorded_at).isoformat(),
             }
             for row in rows
         ],
@@ -942,7 +958,14 @@ def matching_loads(user: User = Depends(require_role("driver")), db: Session = D
         return []
     last = db.scalar(select(FreightRequest).where(FreightRequest.driver_id == user.id, FreightRequest.status == "completed").order_by(FreightRequest.id.desc()).limit(1))
     jobs = list(db.scalars(select(FreightRequest).where(FreightRequest.status == "open", FreightRequest.weight_kg <= truck.capacity_kg, FreightRequest.vehicle_type == truck.vehicle_type)))
-    return sorted([{**booking_view(job, db), "return_load_candidate": bool(last and job.pickup.strip().casefold() == last.destination.strip().casefold())} for job in jobs], key=lambda job: not job["return_load_candidate"])
+    results = []
+    for job in jobs:
+        distance = None
+        if last and all(v is not None for v in (last.destination_lat, last.destination_lon, job.pickup_lat, job.pickup_lon)):
+            distance = round(distance_metres(last.destination_lat, last.destination_lon, job.pickup_lat, job.pickup_lon) / 1000, 2)
+        candidate = distance <= 30 if distance is not None else bool(last and job.pickup.strip().casefold() == last.destination.strip().casefold())
+        results.append({**booking_view(job, db), "return_load_candidate": candidate, "return_pickup_km": distance})
+    return sorted(results, key=lambda job: (not job["return_load_candidate"], job["return_pickup_km"] if job["return_pickup_km"] is not None else float("inf")))
 
 
 @app.get("/api/bookings/{booking_id}/delivery-proof")
@@ -966,9 +989,33 @@ def arrival_estimate(booking_id: int, user: User = Depends(current_user), db: Se
     elapsed = meter["elapsed_seconds"] or 0
     speed = meter["observed_km"] / (elapsed / 3600) if elapsed >= 120 else 0
     eta = round(remaining / speed * 60) if speed >= 5 and not meter["gps_gaps"] else None
+    latest = db.scalar(select(Location).where(Location.booking_id == booking.id).order_by(Location.id.desc()).limit(1))
+    routed = None
+    if latest and booking.status == "in_transit" and booking.location_sharing_consent and booking.destination_lat is not None and booking.destination_lon is not None and tracking_status(booking, latest)[0] == "LIVE":
+        routed = road_estimate(latest.latitude, latest.longitude, booking.destination_lat, booking.destination_lon)
+    if routed:
+        remaining, eta = routed
     return {"remaining_estimated_km": round(remaining, 2), "eta_minutes": eta,
-            "near_estimated_arrival": remaining <= 10 and not meter["gps_gaps"],
-            "route_verified": False}
+            "near_estimated_arrival": remaining <= 10 and (bool(routed) or (meter["observed_km"] > 0 and not meter["gps_gaps"])),
+            "route_verified": bool(routed), "source": "configured_road_router" if routed else "gps_distance_estimate"}
+
+
+def road_estimate(lat, lon, dest_lat, dest_lon):
+    # Operator-owned routing service only; never send driver data to a public service by default.
+    base = os.getenv("TRUCKLINK_PRIVATE_OSRM_URL", "").rstrip("/")
+    if not base:
+        return None
+    from urllib.request import urlopen
+    try:
+        with urlopen(f"{base}/route/v1/driving/{lon},{lat};{dest_lon},{dest_lat}?overview=false&steps=false", timeout=3) as response:
+            data = json.loads(response.read(100000))
+        route = data["routes"][0]
+        distance, duration = float(route["distance"]), float(route["duration"])
+        if not (0 <= distance <= 10000000 and 0 <= duration <= 2000000):
+            return None
+        return distance / 1000, round(duration / 60)
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return None
 
 
 class DemoServiceInput(BaseModel):
