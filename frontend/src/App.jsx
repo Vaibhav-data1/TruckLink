@@ -491,6 +491,7 @@ function App() {
 
     {!session && page === 'home' && <Landing setPage={setPage} showOfflineDocs={showOfflineDocs} />}
     {!session && ['login', 'register'].includes(page) && <Auth page={page} setPage={setPage} onSubmit={authenticate} />}
+    {!session && page === 'login' && <DemoOtpLogin onLogin={result => {localStorage.setItem('trucklink-session',JSON.stringify(result));setSession(result);setPage('dashboard')}} />}
     {session && <div className="layout">
       <aside className="sidebar">
         <div className="sidebar-user"><span className="avatar avatar-large">{session.user.name[0]}</span><div><strong>{session.user.name}</strong><small>{session.user.role === 'customer' ? 'Goods owner' : 'Truck driver'}</small></div></div>
@@ -504,9 +505,10 @@ function App() {
         {page === 'market' && <Marketplace jobs={matchedJobs ?? available} onAccept={accept} onSelect={selectBooking} />}
         {page === 'history' && <History bookings={bookings} onSelect={selectBooking} />}
         {page === 'booking' && current && <BookingDetail booking={current} role={session.user.role} locationData={currentLocationData} route={currentRoute} follow={followTruck} setFollow={setFollowTruck} documents={documents} issueCode={issueCode} verify={verify} perform={perform} setLocationConsent={setLocationConsent} onUpload={upload} saveOffline={saveOffline} />}
-        {page === 'booking' && current && current.driver_id && !['open','cancelled'].includes(current.status) && <TripExtras key={current.id} booking={current} token={token} role={userRole} />}
+        {page === 'booking' && current && !['cancelled'].includes(current.status) && (current.customer_id === session.user.id || current.driver_id === session.user.id) && <TripExtras key={current.id} booking={current} token={token} role={userRole} />}
         {page === 'demo' && DEMO_TRACKING_ENABLED && <DemoTracking onBack={() => setPage('dashboard')} />}
         {page === 'profile' && profile && <Profile profile={profile} onSave={saveProfile} />}
+        {page === 'profile' && <AdminReview token={token} />}
         {page === 'help' && <Help />}
       </main>
     </div>}
@@ -693,9 +695,20 @@ function TripExtras({booking,token,role}) {
   const [rating,setRating] = useState(null)
   const [eta,setEta] = useState(null)
   const [disputes,setDisputes] = useState([])
+  const [autopay,setAutopay] = useState(null)
+  const [services,setServices] = useState([])
+  const arrivalNotified = useRef(false)
   const base = `/api/bookings/${booking.id}`
   const loadDisputes = () => api(base+'/disputes',{token}).then(setDisputes).catch(e=>setResult(e.message))
-  useEffect(()=>{void loadDisputes(); api(base+'/driver-rating',{token}).then(setRating).catch(()=>{})},[base,token])
+  const loadExtras=()=>{api(base+'/demo-autopay',{token}).then(setAutopay).catch(()=>{});api('/api/demo/services',{token}).then(rows=>setServices(rows.filter(x=>x.booking_id===booking.id))).catch(()=>{})}
+  useEffect(()=>{void loadDisputes(); loadExtras(); api(base+'/driver-rating',{token}).then(setRating).catch(()=>{})},[base,token,booking.status])
+  useEffect(()=>{
+    if(eta?.near_estimated_arrival && !arrivalNotified.current && booking.status==='in_transit'){
+      arrivalNotified.current=true
+      setResult('Estimated arrival is near. Confirm actual location before delivery.')
+      if('Notification' in window && Notification.permission==='granted') new Notification('TruckLink: estimated arrival is near')
+    }
+  },[eta,booking.status])
   useEffect(()=>{
     if(booking.status !== 'in_transit') return
     let alive=true
@@ -704,7 +717,7 @@ function TripExtras({booking,token,role}) {
     return ()=>{alive=false;clearInterval(timer)}
   },[base,token,booking.status])
   async function post(path,body) {
-    try { await api(path,{token,method:'POST',body:JSON.stringify(body)});setResult('Record saved.');void loadDisputes() }
+    try { await api(path,{token,method:'POST',body:JSON.stringify(body)});setResult('Record saved.');void loadDisputes();loadExtras() }
     catch(e){setResult(e.message)}
   }
   async function receipt() {
@@ -715,6 +728,12 @@ function TripExtras({booking,token,role}) {
     }catch(e){setResult(e.message)}
   }
   return <section className="panel"><h2>Trip services</h2>
+    {role==='customer' && ['accepted','awaiting_loading'].includes(booking.status) && <label><input type="checkbox" checked={!!autopay?.enabled} onChange={e=>post(base+'/demo-autopay',{enabled:e.target.checked})}/> Authorize automatic demo payments (no money moves)</label>}
+    {autopay?.enabled && <p>Automatic sandbox payments enabled. {autopay.review_required?'Distance review required; no automatic final payout.':autopay.payout_paise!=null?`Demo payout ₹${autopay.payout_paise/100}`:''}</p>}
+    {role==='customer' && booking.status==='open' && <form onSubmit={e=>{e.preventDefault();void post('/api/demo/services',{kind:'stops',booking_id:booking.id,stops:String(new FormData(e.currentTarget).get('stops')).split('\n').map(x=>x.trim()).filter(Boolean)})}}><label>Intermediate stops (one per line)<textarea name="stops" required maxLength="2000"/></label><button className="button button-outline">Save stops</button></form>}
+    {services.filter(x=>x.kind==='stops').slice(0,1).map(x=><p key={x.id}>Stops: {x.stops.join(' → ')}</p>)}
+    {services.filter(x=>['insurance','claim','dispute_resolution'].includes(x.kind)).map(x=><p key={x.id}>{x.kind}: {x.status} {x.review_note||x.note||''}</p>)}
+    {booking.status==='in_transit' && 'Notification' in window && <button className="button button-outline" onClick={()=>Notification.requestPermission().catch(()=>{})}>Enable arrival notifications</button>}
     {rating && <p>Driver rating: {rating.average ?? 'Not rated'} ({rating.count} reviews)</p>}
     {booking.status==='in_transit' && eta && <p>Estimated remaining: {eta.remaining_estimated_km} km · ETA: {eta.eta_minutes ?? 'Unavailable'} {eta.eta_minutes != null && 'min'} {eta.near_estimated_arrival && '· Near estimated arrival'} (not road-routed)</p>}
     {['in_transit','delivered','completed','loading_verified'].includes(booking.status) && <button className="button button-outline" onClick={receipt}>Download internal trip PDF</button>}
@@ -725,6 +744,40 @@ function TripExtras({booking,token,role}) {
     {role==='customer' && ['delivered','completed'].includes(booking.status) && <form onSubmit={e=>{e.preventDefault();void post('/api/demo/services',{kind:'claim',booking_id:booking.id,note:new FormData(e.currentTarget).get('note')})}}><label>Demo insurance claim<textarea name="note" required maxLength="2000"/></label><button className="button button-outline">Submit demo claim</button></form>}
     <p><a href="tel:112">Call emergency services (112 in India)</a> · TruckLink does not dispatch assistance.</p>
     <p role="status">{result}</p><small>Insurance and financial features are academic simulations, not actual policies or transactions.</small>
+  </section>
+}
+
+function DemoOtpLogin({onLogin}) {
+  const [challenge,setChallenge]=useState(null)
+  const [result,setResult]=useState('')
+  async function submit(e){
+    e.preventDefault()
+    const values=Object.fromEntries(new FormData(e.currentTarget))
+    try{
+      if(!challenge){setChallenge(await api('/api/auth/demo-otp/request',{method:'POST',body:JSON.stringify(values)}));setResult('Local demo code returned. No SMS or email was sent.')}
+      else{onLogin(await api('/api/auth/demo-otp/verify',{method:'POST',body:JSON.stringify({challenge_id:challenge.challenge_id,code:values.code})}))}
+    }catch(err){setResult(err.message)}
+  }
+  return <section className="panel"><h2>Local OTP sign-in demo</h2><p>Requires existing password and explicit server enablement.</p><form onSubmit={submit}>
+    {!challenge?<><label>Phone or email<input name="identifier" required/></label><label>Password<input name="password" type="password" required/></label></>:<><p>Demo code: {challenge.demo_code}</p><label>Code<input name="code" pattern="[0-9]{6}" required/></label></>}
+    <button className="button button-outline">{challenge?'Verify demo code':'Request demo code'}</button>
+  </form><p role="status">{result}</p></section>
+}
+function AdminReview({token}) {
+  const [data,setData]=useState(null)
+  const [result,setResult]=useState('')
+  const load=()=>api('/api/admin/review',{token}).then(setData).catch(()=>setData(null))
+  useEffect(()=>{void load()},[token])
+  if(!data)return null
+  async function decide(e,kind,id){
+    e.preventDefault()
+    const body=Object.fromEntries(new FormData(e.currentTarget))
+    try{await api(`/api/admin/review/${kind}/${id}`,{token,method:'PATCH',body:JSON.stringify(body)});setResult('Review recorded');void load()}catch(err){setResult(err.message)}
+  }
+  return <section className="panel"><h2>Administrative sandbox reviews</h2>
+    {data.disputes.map(d=><div key={d.id}><p>Dispute #{d.id}: {d.reason} — {d.status}</p>{d.status==='open'&&<form onSubmit={e=>decide(e,'dispute',d.id)}><input name="status" type="hidden" value="resolved"/><label>Resolution note<input name="note" required minLength="3"/></label><button>Resolve</button></form>}</div>)}
+    {data.services.map(d=><div key={d.id}><p>{d.kind} #{d.id}: {d.status}</p>{['demo_review_requested','demo_claim_submitted'].includes(d.status)&&<form onSubmit={e=>decide(e,'service',d.id)}><select name="status"><option>approved</option><option>rejected</option></select><label>Review note<input name="note" required minLength="3"/></label><button>Record decision</button></form>}</div>)}
+    <p role="status">{result}</p>
   </section>
 }
 export default App
