@@ -121,6 +121,7 @@ function App() {
   const [followTruck, setFollowTruck] = useState(true)
   const [documentState, setDocumentState] = useState({ bookingId: null, documents: [] })
   const [meter, setMeter] = useState(null)
+  const [matchedJobs, setMatchedJobs] = useState(null)
   const [voice, setVoice] = useState(false)
   const [voiceLanguage, setVoiceLanguage] = useState('en-IN')
   const announcedLoads = useRef(new Set())
@@ -278,6 +279,15 @@ function App() {
 
   const active = useMemo(() => bookings.filter((b) => !['completed', 'cancelled'].includes(b.status)), [bookings])
   const complete = useMemo(() => bookings.filter((b) => b.status === 'completed'), [bookings])
+  useEffect(() => {
+    setMatchedJobs(null)
+    if (!token || userRole !== 'driver' || page !== 'market') return
+    let alive = true
+    const load = () => api('/api/driver/matching', { token }).then(rows => { if (alive) setMatchedJobs(rows) }).catch(() => {})
+    void load()
+    const timer = setInterval(load, 15000)
+    return () => { alive = false; clearInterval(timer) }
+  }, [token, userRole, page, bookings])
   const available = useMemo(() => bookings.filter((b) => b.status === 'open'), [bookings])
   useEffect(() => {
     if (!token || userRole !== 'driver' || !voice) return
@@ -489,10 +499,12 @@ function App() {
       </aside>
       <main className="content">
         {page === 'dashboard' && <Dashboard user={session.user} active={active} complete={complete} setPage={setPage} select={selectBooking} lookup={lookupTracking} demoEnabled={DEMO_TRACKING_ENABLED} />}
+        {page === 'dashboard' && session.user.role === 'driver' && <DriverServices token={token} />}
         {page === 'create' && <CreateBooking onSubmit={createBooking} estimate={estimate} />}
-        {page === 'market' && <Marketplace jobs={available} onAccept={accept} onSelect={selectBooking} />}
+        {page === 'market' && <Marketplace jobs={matchedJobs ?? available} onAccept={accept} onSelect={selectBooking} />}
         {page === 'history' && <History bookings={bookings} onSelect={selectBooking} />}
         {page === 'booking' && current && <BookingDetail booking={current} role={session.user.role} locationData={currentLocationData} route={currentRoute} follow={followTruck} setFollow={setFollowTruck} documents={documents} issueCode={issueCode} verify={verify} perform={perform} setLocationConsent={setLocationConsent} onUpload={upload} saveOffline={saveOffline} />}
+        {page === 'booking' && current && current.driver_id && !['open','cancelled'].includes(current.status) && <TripExtras key={current.id} booking={current} token={token} role={userRole} />}
         {page === 'demo' && DEMO_TRACKING_ENABLED && <DemoTracking onBack={() => setPage('dashboard')} />}
         {page === 'profile' && profile && <Profile profile={profile} onSave={saveProfile} />}
         {page === 'help' && <Help />}
@@ -548,7 +560,7 @@ function CreateBooking({ onSubmit, estimate }) {
 
 function Marketplace({ jobs, onAccept, onSelect }) {
   return <div className="page-wrap"><div className="page-heading"><div><span className="eyebrow">AVAILABLE FREIGHT</span><h1>Find your next load.</h1><p>Review trip details and fare before you accept.</p></div><span className="count-pill">{jobs.length} available</span></div>
-    {jobs.length ? <div className="job-grid">{jobs.map((job) => <article className="job-card" key={job.id}><div className="job-top"><span className="status-tag status-open">OPEN JOB</span><strong>₹{job.fare.toLocaleString('en-IN')}</strong></div><RouteText booking={job} /><div className="job-meta"><span>{job.distance_km} km</span><span>{job.goods_type}</span><span>{job.weight_kg.toLocaleString('en-IN')} kg</span></div>{job.description && <p>{job.description}</p>}<div className="job-actions"><button className="button button-primary" onClick={() => onAccept(job)}>Accept job</button><button className="button button-outline" onClick={() => onSelect(job)}>Details</button></div></article>)}</div> : <div className="empty-card"><h3>No open loads right now</h3><p>New customer requests show up here. Check back soon.</p></div>}
+    {jobs.length ? <div className="job-grid">{jobs.map((job) => <article className="job-card" key={job.id}><div className="job-top"><span className="status-tag status-open">OPEN JOB</span><strong>₹{job.fare.toLocaleString('en-IN')}</strong></div><RouteText booking={job} /><div className="job-meta"><span>{job.distance_km} km</span><span>{job.goods_type}</span><span>{job.weight_kg.toLocaleString('en-IN')} kg</span></div>{job.return_load_candidate && <p>Potential return load</p>}{job.description && <p>{job.description}</p>}<div className="job-actions"><button className="button button-primary" onClick={() => onAccept(job)}>Accept job</button><button className="button button-outline" onClick={() => onSelect(job)}>Details</button></div></article>)}</div> : <div className="empty-card"><h3>No open loads right now</h3><p>New customer requests show up here. Check back soon.</p></div>}
   </div>
 }
 
@@ -589,8 +601,8 @@ function BookingDetail({
         return <li className={reached ? 'reached' : ''} key={key}><b>{reached ? '✓' : index + 1}</b><span><strong>{label}</strong><small>{['A driver has taken the job', 'Customer shares a demo code', 'Driver can share GPS location', 'Customer confirms delivery'][index]}</small></span></li>
       })}</ol>
       <div className="action-area">
-        {customer && booking.status === 'accepted' && <button className="button button-primary" onClick={() => issueCode('start')}>Create loading verification code</button>}
-        {customer && booking.status === 'in_transit' && <button className="button button-primary" onClick={() => issueCode('delivery')}>Create delivery verification code</button>}
+        {customer && ['accepted','awaiting_loading'].includes(booking.status) && <button className="button button-primary" onClick={() => issueCode('start')}>Create loading verification code</button>}
+        {customer && ['in_transit','delivered'].includes(booking.status) && <button className="button button-primary" onClick={() => issueCode('delivery')}>Create delivery verification code</button>}
         {!customer && ['awaiting_loading', 'delivered'].includes(booking.status) && <form className="otp-form" onSubmit={(e) => verify(e, booking, booking.status === 'delivered' ? 'delivery' : 'start')}><label>{booking.status === 'delivered' ? 'Delivery code from customer' : 'Loading code from customer'}<input name="code" inputMode="numeric" pattern="[0-9]{6}" maxLength="6" required placeholder="6-digit demo code" /></label><button className="button button-primary">Verify code</button></form>}
         {!customer && booking.status === 'loading_verified' && <button className="button button-primary" onClick={() => perform(`/api/bookings/${booking.id}/status?status=in_transit`, { method: 'PATCH' }, 'Trip started. Share GPS during the trip.')}>Start trip</button>}
         {!customer && booking.status === 'in_transit' && <div className="consent-box"><p>Live GPS shares your device location with this booking’s customer every 3 seconds while this trip is active.</p><button className={`button ${booking.location_sharing_consent ? 'button-danger' : 'button-primary'}`} onClick={() => setLocationConsent(booking, !booking.location_sharing_consent)}>{booking.location_sharing_consent ? 'Stop sharing my location' : 'Consent & start live tracking'}</button></div>}
@@ -600,7 +612,8 @@ function BookingDetail({
       </div>
     </section>
     <section className="panel"><div className="section-heading"><div><h2>Fare & payment</h2><p>Estimated pricing — demo settlement only.</p></div></div><div className="fare-rows"><div><span>{booking.distance_km} km estimated</span><b>₹{booking.fare.toLocaleString('en-IN')}</b></div><div><span>Paid (simulated)</span><b>₹{booking.paid.toLocaleString('en-IN')}</b></div><div className="fare-total"><span>Balance</span><b>₹{booking.balance.toLocaleString('en-IN')}</b></div></div>
-      {customer && booking.status === 'accepted' && booking.balance > 0 && <button className="button button-outline button-wide" onClick={() => perform(`/api/bookings/${booking.id}/payment?kind=deposit`, { method: 'POST' }, 'Demo payment recorded. No money was transferred.')}>Simulate 20% deposit</button>}
+      {customer && booking.status === 'accepted' && booking.balance > 0 && <button className="button button-outline button-wide" onClick={() => perform(`/api/bookings/${booking.id}/payment?kind=deposit`, { method: 'POST' }, 'Demo payment recorded. No money was transferred.')}>Simulate rounded advance</button>}
+      {customer && booking.status === 'in_transit' && booking.balance > 0 && <button className="button button-outline" onClick={() => perform(`/api/bookings/${booking.id}/payment?kind=prearrival`, {method:'POST'}, 'Demo remaining estimate recorded.')}>Simulate pre-arrival payment</button>}
       {customer && booking.status === 'completed' && booking.balance > 0 && <button className="button button-primary button-wide" onClick={() => perform(`/api/bookings/${booking.id}/payment?kind=settlement`, { method: 'POST' }, 'Demo settlement recorded. No money was transferred.')}>Simulate final settlement</button>}
       <div className="demo-label">ACADEMIC DEMO · NO MONEY TRANSFERRED</div>
     </section>
@@ -658,4 +671,60 @@ function Help() {
   return <div className="page-wrap narrow"><div className="page-heading"><div><span className="eyebrow">HERE TO HELP</span><h1>Simple trip guidance</h1><p>TruckLink is an academic prototype, built to make freight steps clear.</p></div></div><div className="help-list"><article><b>01</b><div><h3>Fares are estimates</h3><p>Fares use estimated distance × ₹20/km, a vehicle type multiplier and ₹500 minimum. This is not a binding quote.</p></div></article><article><b>02</b><div><h3>Demo verification codes</h3><p>Customers create a code on the trip screen and share it with their driver. No SMS messages are sent.</p></div></article><article><b>03</b><div><h3>Payments are simulated</h3><p>Payment buttons record a demo deposit or settlement. No bank, card or wallet is charged.</p></div></article><article><b>04</b><div><h3>Live location sharing</h3><p>After explicit consent, the assigned driver’s browser shares actual device GPS every 3 seconds during an active trip. Sharing can be stopped at any time and is never enabled outside an active trip.</p></div></article><article><b>05</b><div><h3>Offline PDFs</h3><p>Save a booking document offline to access it from this device without a network connection.</p></div></article></div></div>
 }
 
+
+function DriverServices({token}) {
+  const [earnings,setEarnings] = useState(null)
+  const [result,setResult] = useState('')
+  useEffect(() => { api('/api/driver/earnings',{token}).then(setEarnings).catch(e => setResult(e.message)) },[token])
+  const submit = async (kind, amount) => {
+    try { const row = await api('/api/demo/services',{token,method:'POST',body:JSON.stringify({kind,amount})}); setResult(`Sandbox record #${row.id}: ${row.status}. No real transaction.`) }
+    catch(e) {setResult(e.message)}
+  }
+  return <section className="panel"><h2>Driver services</h2>
+    {earnings && <p>Completed trips: {earnings.completed_trips} · Estimated gross: ₹{earnings.estimated_gross_rupees} · Real payouts: ₹0</p>}
+    <form onSubmit={e => {e.preventDefault(); void submit('fastag', Number(new FormData(e.currentTarget).get('amount')))}}><label>Demo FASTag recharge (₹)<input name="amount" type="number" min="100" max="10000" required /></label><button className="button button-outline">Record demo recharge</button></form>
+    <button className="button button-outline" onClick={() => submit('verification')}>Request demo verification</button>
+    <p role="status">{result}</p><p>Sandbox only. No toll balance or verified identity is issued.</p>
+  </section>
+}
+
+function TripExtras({booking,token,role}) {
+  const [result,setResult] = useState('')
+  const [rating,setRating] = useState(null)
+  const [eta,setEta] = useState(null)
+  const [disputes,setDisputes] = useState([])
+  const base = `/api/bookings/${booking.id}`
+  const loadDisputes = () => api(base+'/disputes',{token}).then(setDisputes).catch(e=>setResult(e.message))
+  useEffect(()=>{void loadDisputes(); api(base+'/driver-rating',{token}).then(setRating).catch(()=>{})},[base,token])
+  useEffect(()=>{
+    if(booking.status !== 'in_transit') return
+    let alive=true
+    const load=()=>api(base+'/arrival-estimate',{token}).then(x=>{if(alive)setEta(x)}).catch(()=>{})
+    void load(); const timer=setInterval(load,15000)
+    return ()=>{alive=false;clearInterval(timer)}
+  },[base,token,booking.status])
+  async function post(path,body) {
+    try { await api(path,{token,method:'POST',body:JSON.stringify(body)});setResult('Record saved.');void loadDisputes() }
+    catch(e){setResult(e.message)}
+  }
+  async function receipt() {
+    try {
+      const res=await fetch(API+base+'/receipt.pdf',{headers:{Authorization:`Bearer ${token}`}})
+      if(!res.ok) throw new Error('Receipt unavailable')
+      const url=URL.createObjectURL(await res.blob());const link=document.createElement('a');link.href=url;link.download='trucklink-trip.pdf';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000)
+    }catch(e){setResult(e.message)}
+  }
+  return <section className="panel"><h2>Trip services</h2>
+    {rating && <p>Driver rating: {rating.average ?? 'Not rated'} ({rating.count} reviews)</p>}
+    {booking.status==='in_transit' && eta && <p>Estimated remaining: {eta.remaining_estimated_km} km · ETA: {eta.eta_minutes ?? 'Unavailable'} {eta.eta_minutes != null && 'min'} {eta.near_estimated_arrival && '· Near estimated arrival'} (not road-routed)</p>}
+    {['in_transit','delivered','completed','loading_verified'].includes(booking.status) && <button className="button button-outline" onClick={receipt}>Download internal trip PDF</button>}
+    {role==='customer' && booking.status==='completed' && <form onSubmit={e=>{e.preventDefault();const d=new FormData(e.currentTarget);void post(base+'/feedback',{rating:Number(d.get('rating')),comment:d.get('comment')})}}><label>Rate driver<select name="rating">{[5,4,3,2,1].map(n=><option key={n}>{n}</option>)}</select></label><label>Review<textarea name="comment" maxLength="1000"/></label><button className="button button-outline">Submit review</button></form>}
+    <form onSubmit={e=>{e.preventDefault();void post(base+'/disputes',{reason:new FormData(e.currentTarget).get('reason')})}}><label>Report a dispute<textarea name="reason" minLength="10" maxLength="2000" required/></label><button className="button button-outline">Submit dispute</button></form>
+    {disputes.map(d=><p key={d.id}>Dispute #{d.id}: {d.status} — {d.reason}</p>)}
+    {role==='customer' && ['accepted','awaiting_loading'].includes(booking.status) && <form onSubmit={e=>{e.preventDefault();const d=new FormData(e.currentTarget);void post('/api/demo/services',{kind:'insurance',booking_id:booking.id,amount:Number(d.get('value')),coverage:Number(d.get('coverage'))})}}><label>Declared cargo value (₹)<input name="value" type="number" min="1" required/></label><label>Demo coverage<select name="coverage"><option>50</option><option>60</option></select></label><button className="button button-outline">Record demo coverage</button></form>}
+    {role==='customer' && ['delivered','completed'].includes(booking.status) && <form onSubmit={e=>{e.preventDefault();void post('/api/demo/services',{kind:'claim',booking_id:booking.id,note:new FormData(e.currentTarget).get('note')})}}><label>Demo insurance claim<textarea name="note" required maxLength="2000"/></label><button className="button button-outline">Submit demo claim</button></form>}
+    <p><a href="tel:112">Call emergency services (112 in India)</a> · TruckLink does not dispatch assistance.</p>
+    <p role="status">{result}</p><small>Insurance and financial features are academic simulations, not actual policies or transactions.</small>
+  </section>
+}
 export default App
