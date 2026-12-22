@@ -126,6 +126,22 @@ class Document(Base):
     created_at: Mapped[datetime] = mapped_column(default=lambda: datetime.now(timezone.utc))
 
 
+class TripFeedback(Base):
+    __tablename__ = "trip_feedback"
+    booking_id: Mapped[int] = mapped_column(ForeignKey("freight_requests.id"), primary_key=True)
+    rating: Mapped[int] = mapped_column(Integer)
+    comment: Mapped[str] = mapped_column(Text, default="")
+
+
+class TripDispute(Base):
+    __tablename__ = "trip_disputes"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    booking_id: Mapped[int] = mapped_column(ForeignKey("freight_requests.id"), index=True)
+    reporter_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    reason: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20), default="open")
+
+
 def migrate_database(database_engine=engine):
     Base.metadata.create_all(database_engine)
     column_additions = {
@@ -460,6 +476,10 @@ def booking_detail(booking_id: int, user: User = Depends(current_user), db: Sess
 
 @app.post("/api/bookings/{booking_id}/accept")
 def accept_booking(booking_id: int, user: User = Depends(require_role("driver")), db: Session = Depends(get_db)):
+    job = get_booking(booking_id, db)
+    truck = db.scalar(select(Truck).where(Truck.driver_id == user.id))
+    if not truck or truck.capacity_kg < job.weight_kg:
+        raise HTTPException(status_code=409, detail="Vehicle capacity is insufficient")
     result = db.execute(
         update(FreightRequest)
         .where(FreightRequest.id == booking_id, FreightRequest.status == "open", FreightRequest.driver_id.is_(None))
@@ -796,3 +816,59 @@ def trip_meter(booking_id: int, user: User = Depends(current_user), db: Session 
             "elapsed_seconds": elapsed, "gps_gaps": gaps,
             "fare_preview": staged_fare(booking.distance_km, metres / 1000, rate, MINIMUM_FARE),
             "billing_authoritative": False, "payment_mode": "preview_only"}
+
+
+class FeedbackInput(BaseModel):
+    rating: int = Field(ge=1, le=5)
+    comment: str = Field(default="", max_length=1000)
+
+
+class DisputeInput(BaseModel):
+    reason: str = Field(min_length=10, max_length=2000)
+
+
+@app.post("/api/bookings/{booking_id}/feedback", status_code=201)
+def submit_feedback(booking_id: int, payload: FeedbackInput, user: User = Depends(require_role("customer")), db: Session = Depends(get_db)):
+    booking = get_booking(booking_id, db)
+    if booking.customer_id != user.id:
+        raise HTTPException(status_code=404, detail="Booking not found")
+    if booking.status != "completed" or db.get(TripFeedback, booking_id):
+        raise HTTPException(status_code=409, detail="Feedback requires a completed, unrated trip")
+    db.add(TripFeedback(booking_id=booking_id, rating=payload.rating, comment=payload.comment))
+    db.commit()
+    return {"rating": payload.rating}
+
+
+@app.post("/api/bookings/{booking_id}/disputes", status_code=201)
+def create_dispute(booking_id: int, payload: DisputeInput, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    booking = get_booking(booking_id, db)
+    if not is_booking_participant(booking, user):
+        raise HTTPException(status_code=404, detail="Booking not found")
+    row = TripDispute(booking_id=booking_id, reporter_id=user.id, reason=payload.reason)
+    db.add(row)
+    db.commit()
+    return {"id": row.id, "status": row.status}
+
+
+@app.get("/api/bookings/{booking_id}/disputes")
+def list_disputes(booking_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    booking = get_booking(booking_id, db)
+    if not is_booking_participant(booking, user):
+        raise HTTPException(status_code=404, detail="Booking not found")
+    return [{"id": row.id, "reason": row.reason, "status": row.status} for row in db.scalars(select(TripDispute).where(TripDispute.booking_id == booking_id, TripDispute.reporter_id == user.id))]
+
+
+@app.get("/api/driver/earnings")
+def driver_earnings(user: User = Depends(require_role("driver")), db: Session = Depends(get_db)):
+    trips = list(db.scalars(select(FreightRequest).where(FreightRequest.driver_id == user.id, FreightRequest.status == "completed")))
+    return {"completed_trips": len(trips), "estimated_gross_rupees": round(sum(t.fare for t in trips), 2), "verified_payout_rupees": 0, "mode": "demo_estimates_only"}
+
+
+@app.get("/api/driver/matching")
+def matching_loads(user: User = Depends(require_role("driver")), db: Session = Depends(get_db)):
+    truck = db.scalar(select(Truck).where(Truck.driver_id == user.id))
+    if not truck:
+        return []
+    last = db.scalar(select(FreightRequest).where(FreightRequest.driver_id == user.id, FreightRequest.status == "completed").order_by(FreightRequest.id.desc()).limit(1))
+    jobs = list(db.scalars(select(FreightRequest).where(FreightRequest.status == "open", FreightRequest.weight_kg <= truck.capacity_kg, FreightRequest.vehicle_type == truck.vehicle_type)))
+    return sorted([{**booking_view(job, db), "return_load_candidate": bool(last and job.pickup.strip().casefold() == last.destination.strip().casefold())} for job in jobs], key=lambda job: not job["return_load_candidate"])
