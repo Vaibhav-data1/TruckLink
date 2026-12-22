@@ -34,6 +34,9 @@ class TrackingTests(unittest.TestCase):
             password_hash="unused",
         )
         self.db.add(user)
+        self.db.flush()
+        if role == "driver":
+            self.db.add(main.Truck(driver_id=user.id, vehicle_type="truck", registration="TEST", capacity_kg=5000))
         self.db.commit()
         return user
 
@@ -224,9 +227,8 @@ class TrackingTests(unittest.TestCase):
         self.assertEqual(accepted["status"], "accepted")
         start_code = main.issue_otp(created["id"], main.OtpInput(kind="start"), customer, self.db)["demo_code"]
         loaded = main.verify_otp(created["id"], main.VerifyOtpInput(kind="start", code=start_code), driver, self.db)
-        self.assertEqual(loaded["status"], "loading_verified")
-        started = main.update_status(created["id"], "in_transit", driver, self.db)
-        self.assertEqual(started["status"], "in_transit")
+        self.assertEqual(loaded["status"], "in_transit")
+        self.assertIsNotNone(loaded["started_at"])
         delivered_code = main.issue_otp(created["id"], main.OtpInput(kind="delivery"), customer, self.db)["demo_code"]
         delivered = main.verify_otp(created["id"], main.VerifyOtpInput(kind="delivery", code=delivered_code), driver, self.db)
         self.assertEqual(delivered["status"], "completed")
