@@ -124,6 +124,7 @@ function App() {
   const [matchedJobs, setMatchedJobs] = useState(null)
   const [voice, setVoice] = useState(false)
   const [voiceLanguage, setVoiceLanguage] = useState('en-IN')
+  const hindi = voiceLanguage === 'hi-IN'
   const announcedLoads = useRef(new Set())
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
@@ -220,6 +221,7 @@ function App() {
     ) return undefined
     try {
       return startLiveTracking({
+        queueOffline: true,
         send: (point, signal) => api(`/api/bookings/${selectedBookingId}/location`, {
           token, method: 'POST', body: JSON.stringify(point), signal,
         }),
@@ -408,8 +410,9 @@ function App() {
       const response = await fetch(`${API}/api/documents/${doc.id}`, { headers: { Authorization: `Bearer ${token}` } })
       if (!response.ok) throw new Error('Could not download the document.')
       const db = await openDocsDb()
+      const blob = await response.blob()
       const tx = db.transaction('documents', 'readwrite')
-      tx.objectStore('documents').put({ id: doc.id, filename: doc.filename, blob: await response.blob() })
+      tx.objectStore('documents').put({ id: doc.id, filename: doc.filename, blob, ownerId: session?.user.id })
       tx.oncomplete = () => say(`${doc.filename} saved on this device for offline access.`)
     } catch (issue) { problem(issue.message) }
   }
@@ -421,15 +424,16 @@ function App() {
         const request = db.transaction('documents').objectStore('documents').getAll()
         request.onsuccess = () => resolve(request.result)
       })
-      if (!rows.length) { say('No offline PDFs saved yet. Open a booking and choose “Save offline”.'); return }
-      rows.forEach((row) => {
+      const ownRows = rows.filter(row => session && row.ownerId === session.user.id)
+      if (!ownRows.length) { say('No offline PDFs saved yet. Open a booking and choose “Save offline”.'); return }
+      ownRows.forEach((row) => {
         const link = document.createElement('a')
         link.href = URL.createObjectURL(row.blob)
         link.download = row.filename
         link.click()
         setTimeout(() => URL.revokeObjectURL(link.href), 1000)
       })
-      say(`${rows.length} saved PDF${rows.length > 1 ? 's' : ''} opened from this device.`)
+      say(`${ownRows.length} saved PDF${ownRows.length > 1 ? 's' : ''} opened from this device.`)
     } catch (issue) { problem(issue.message) }
   }
 
@@ -465,15 +469,15 @@ function App() {
   const currentRoute = routePoints.filter((point) => point.booking_id === current?.id)
   const documents = documentState.bookingId === current?.id ? documentState.documents : []
   const nav = session ? [
-    ['dashboard', 'Home', '⌂'],
-    [session.user.role === 'customer' ? 'create' : 'market', session.user.role === 'customer' ? 'Book a truck' : 'Find loads', '+'],
-    ['history', 'Trips', '▤'], ['profile', 'Profile', '○'],
+    ['dashboard', hindi ? 'होम' : 'Home', '⌂'],
+    [session.user.role === 'customer' ? 'create' : 'market', session.user.role === 'customer' ? (hindi ? 'ट्रक बुक करें' : 'Book a truck') : (hindi ? 'माल खोजें' : 'Find loads'), '+'],
+    ['history', hindi ? 'यात्राएँ' : 'Trips', '▤'], ['profile', hindi ? 'प्रोफ़ाइल' : 'Profile', '○'],
   ] : []
 
   return <div className="app-shell">
     <header className="topbar">
       <button className="brand" onClick={() => setPage(session ? 'dashboard' : 'home')}><span className="brand-mark">T</span><span>Truck<span>Link</span></span></button>
-      <div className="top-actions"><span className={`network ${online ? 'is-online' : 'is-offline'}`}><i />{online ? 'Online' : 'Offline'}</span><button className="button button-outline button-small" onClick={install}>Install app</button>{session && <button className="avatar" onClick={() => setPage('profile')} aria-label="Profile">{session.user.name[0]}</button>}</div>
+      <div className="top-actions"><span className={`network ${online ? 'is-online' : 'is-offline'}`}><i />{online ? (hindi?'ऑनलाइन':'Online') : (hindi?'ऑफ़लाइन':'Offline')}</span><button className="button button-outline button-small" onClick={install}>Install app</button>{session && <button className="avatar" onClick={() => setPage('profile')} aria-label="Profile">{session.user.name[0]}</button>}</div>
     </header>
     <div style={{padding: '8px 16px'}}>
       <label><input type="checkbox" checked={voice} onChange={e => { setVoice(e.target.checked); if (!e.target.checked) window.speechSynthesis?.cancel() }} /> Voice assistance</label>
