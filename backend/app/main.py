@@ -558,6 +558,8 @@ def issue_otp(booking_id: int, payload: OtpInput, user: User = Depends(require_r
     if not valid_status:
         raise HTTPException(status_code=409, detail="This trip is not ready for verification")
     code = f"{secrets.randbelow(1_000_000):06d}"
+    if booking.otp_expires_at and utc_datetime(booking.otp_expires_at) > datetime.now(timezone.utc) + timedelta(minutes=9, seconds=30):
+        raise HTTPException(status_code=429, detail="Wait 30 seconds before generating another code")
     booking.otp_hash = hmac.new(TOKEN_SECRET.encode(), f"{booking.id}:{payload.kind}:{code}".encode(), hashlib.sha256).hexdigest()
     booking.otp_attempts = 0
     booking.otp_kind = payload.kind
@@ -948,7 +950,8 @@ def list_disputes(booking_id: int, user: User = Depends(current_user), db: Sessi
 @app.get("/api/driver/earnings")
 def driver_earnings(user: User = Depends(require_role("driver")), db: Session = Depends(get_db)):
     trips = list(db.scalars(select(FreightRequest).where(FreightRequest.driver_id == user.id, FreightRequest.status == "completed")))
-    return {"completed_trips": len(trips), "estimated_gross_rupees": round(sum(t.fare for t in trips), 2), "verified_payout_rupees": 0, "mode": "demo_estimates_only"}
+    payouts = list(db.scalars(select(Payment.amount).where(Payment.driver_id == user.id, Payment.kind == "payout")))
+    return {"completed_trips": len(trips), "estimated_gross_rupees": round(sum(t.fare for t in trips), 2), "sandbox_payout_rupees": round(sum(payouts), 2), "verified_payout_rupees": 0, "mode": "demo_estimates_only"}
 
 
 @app.get("/api/driver/matching")
@@ -1174,12 +1177,19 @@ def finalize_demo_payment(booking, user, db):
         return
     if (utc_datetime(points[0].recorded_at)-utc_datetime(booking.started_at)).total_seconds() > 30 or (utc_datetime(booking.ended_at)-utc_datetime(points[-1].recorded_at)).total_seconds() > 30:
         return
-    final = meter["fare_preview"]["final_paise"]
+    settle_demo_ledger(booking, db, meter["fare_preview"]["final_paise"])
+
+
+def settle_demo_ledger(booking, db, final):
+    # Atomic claim prevents two concurrent finalizers from both writing payout rows.
+    result = db.execute(update(DemoAuthorization).where(DemoAuthorization.booking_id == booking.id,
+        DemoAuthorization.enabled == True, DemoAuthorization.final_paise.is_(None)).values(final_paise=final, payout_paise=final))
+    if result.rowcount != 1:
+        return False
     paid = round(sum(p.amount for p in payment_rows(booking, db) if p.kind != "payout") * 100)
     record_demo_payment(booking, db, "adjustment", final - paid)
     record_demo_payment(booking, db, "payout", final)
-    auth.final_paise = final
-    auth.payout_paise = final
+    return True
 
 
 class AutoPayInput(BaseModel):
@@ -1282,7 +1292,8 @@ class AdminDecision(BaseModel):
 
 @app.get("/api/admin/review")
 def admin_review(user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    return {"disputes": [{"id": d.id, "booking_id": d.booking_id, "reason": d.reason, "status": d.status} for d in db.scalars(select(TripDispute).order_by(TripDispute.id.desc()).limit(100))],
+    pending_mileage = list(db.scalars(select(FreightRequest).join(DemoAuthorization, DemoAuthorization.booking_id == FreightRequest.id).where(FreightRequest.status == "completed", DemoAuthorization.enabled == True, DemoAuthorization.final_paise.is_(None)).limit(100)))
+    return {"mileage": [{"id": b.id, "tracking_number": b.tracking_number, "estimated_km": b.distance_km} for b in pending_mileage], "disputes": [{"id": d.id, "booking_id": d.booking_id, "reason": d.reason, "status": d.status} for d in db.scalars(select(TripDispute).order_by(TripDispute.id.desc()).limit(100))],
             "services": [{"id": d.id, "kind": d.kind, "user_id": d.user_id, **json.loads(d.data)} for d in db.scalars(select(DemoServiceRecord).where(DemoServiceRecord.kind.in_(["claim","verification"])).order_by(DemoServiceRecord.id.desc()).limit(100))]}
 
 
@@ -1305,3 +1316,23 @@ def admin_decision(kind: Literal["dispute", "service"], record_id: int, payload:
         row.data = json.dumps(data)
     db.commit()
     return {"status":payload.status,"mode":"sandbox"}
+
+
+class MileageReview(BaseModel):
+    reviewed_km: float = Field(gt=0, le=10000)
+    note: str = Field(min_length=10, max_length=1000)
+
+
+@app.post("/api/admin/mileage/{booking_id}")
+def review_demo_mileage(booking_id: int, payload: MileageReview, user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    booking = get_booking(booking_id, db)
+    if booking.status != "completed":
+        raise HTTPException(status_code=409, detail="Completed trip required")
+    if not settle_demo_ledger(booking, db, demo_fare(booking, payload.reviewed_km)["final_paise"]):
+        raise HTTPException(status_code=409, detail="No pending automatic sandbox settlement")
+    db.add(DemoServiceRecord(user_id=booking.customer_id, booking_id=booking.id, kind="mileage_review",
+        data=json.dumps({"status":"demo_reviewed","reviewed_km":payload.reviewed_km,"note":payload.note,"admin_id":user.id})))
+    db.commit()
+    return {"status":"demo_settled","mode":"sandbox_no_money"}
+
+
