@@ -120,6 +120,8 @@ function App() {
   const [routePoints, setRoutePoints] = useState([])
   const [followTruck, setFollowTruck] = useState(true)
   const [documentState, setDocumentState] = useState({ bookingId: null, documents: [] })
+  const [meter, setMeter] = useState(null)
+  const [voice, setVoice] = useState(false)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const [online, setOnline] = useState(navigator.onLine)
@@ -245,6 +247,33 @@ function App() {
     }
   }, [token, userRole, selectedBookingId, selectedStatus, selectedConsent, selectedTrackingNumber])
 
+  useEffect(() => {
+    setMeter(null)
+    if (!token || !selectedBookingId || !['in_transit','delivered','completed'].includes(selectedStatus)) return
+    let active = true
+    let busy = false
+    const load = async () => {
+      if (busy) return
+      busy = true
+      try {
+        const result = await api(`/api/bookings/${selectedBookingId}/trip-meter`, { token })
+        if (active) setMeter({ ...result, bookingId: selectedBookingId })
+      } catch { if (active) setMeter(null) }
+      finally { busy = false }
+    }
+    void load()
+    const timer = setInterval(load, 3000)
+    return () => { active = false; clearInterval(timer) }
+  }, [token, selectedBookingId, selectedStatus])
+
+  function speak(message) {
+    if (!('speechSynthesis' in window)) return
+    window.speechSynthesis.cancel()
+    const utterance = new SpeechSynthesisUtterance(message)
+    utterance.lang = 'en-IN'
+    window.speechSynthesis.speak(utterance)
+  }
+
   const active = useMemo(() => bookings.filter((b) => !['completed', 'cancelled'].includes(b.status)), [bookings])
   const complete = useMemo(() => bookings.filter((b) => b.status === 'completed'), [bookings])
   const available = useMemo(() => bookings.filter((b) => b.status === 'open'), [bookings])
@@ -273,6 +302,7 @@ function App() {
       setSession(result)
       setPage('dashboard')
       say(`Welcome, ${result.user.name}!`)
+      if (voice) speak(`Welcome to TruckLink, ${result.user.name}`)
     } catch (issue) { problem(issue.message) }
   }
 
@@ -343,7 +373,7 @@ function App() {
     body.append('file', file)
     const result = await perform(`/api/bookings/${selected.id}/documents`, { method: 'POST', body }, 'PDF uploaded securely.')
     if (result) {
-      setDocuments(await api(`/api/bookings/${selected.id}/documents`, { token }))
+      setDocumentState({ bookingId: selected.id, documents: await api(`/api/bookings/${selected.id}/documents`, { token }) })
       event.currentTarget.reset()
     }
   }
@@ -418,6 +448,16 @@ function App() {
       <button className="brand" onClick={() => setPage(session ? 'dashboard' : 'home')}><span className="brand-mark">T</span><span>Truck<span>Link</span></span></button>
       <div className="top-actions"><span className={`network ${online ? 'is-online' : 'is-offline'}`}><i />{online ? 'Online' : 'Offline'}</span><button className="button button-outline button-small" onClick={install}>Install app</button>{session && <button className="avatar" onClick={() => setPage('profile')} aria-label="Profile">{session.user.name[0]}</button>}</div>
     </header>
+    <div style={{padding: '8px 16px'}}>
+      <label><input type="checkbox" checked={voice} onChange={e => { setVoice(e.target.checked); if (!e.target.checked) window.speechSynthesis?.cancel() }} /> Voice assistance</label>
+      {voice && session?.user.role === 'driver' && available.length > 0 && <button className="button button-small" onClick={() => speak(available.map(job => `${job.goods_type}, from ${job.pickup} to ${job.destination}, fare ${job.fare} rupees`).join('. '))}>Read available loads</button>}
+    </div>
+    {page === 'booking' && meter?.bookingId === selectedBookingId && meter && <section style={{padding: '16px'}} aria-label="Trip meter">
+      <h2>Trip meter</h2>
+      <p>Truck ID: {meter.truck_id ?? 'Unavailable'} · Observed distance: {meter.observed_km} km</p>
+      <p>Duration: {meter.elapsed_seconds == null ? 'Unavailable' : Math.floor(meter.elapsed_seconds / 60) + ' min ' + meter.elapsed_seconds % 60 + ' sec'} · GPS gaps: {meter.gps_gaps}</p>
+      <p>Indicative fare: ₹{(meter.fare_preview.final_paise / 100).toFixed(2)} (preview only, not a charge)</p>
+    </section>}
     {notice && <div className="notice" role="status">{notice}<button onClick={() => setNotice('')} aria-label="Dismiss">×</button></div>}
     {error && <div className="alert" role="alert">{error}<button onClick={() => setError('')} aria-label="Dismiss">×</button></div>}
 
