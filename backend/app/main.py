@@ -154,6 +154,24 @@ class DemoServiceRecord(Base):
     created_at: Mapped[datetime] = mapped_column(default=lambda: datetime.now(timezone.utc))
 
 
+class DemoAuthorization(Base):
+    __tablename__ = "demo_authorizations"
+    booking_id: Mapped[int] = mapped_column(ForeignKey("freight_requests.id"), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    final_paise: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    payout_paise: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class LoginChallenge(Base):
+    __tablename__ = "login_challenges"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    digest: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[datetime] = mapped_column()
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    used: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
 def migrate_database(database_engine=engine):
     Base.metadata.create_all(database_engine)
     column_additions = {
@@ -522,6 +540,7 @@ def issue_otp(booking_id: int, payload: OtpInput, user: User = Depends(require_r
         booking.status = "awaiting_loading"
     else:
         booking.status = "delivered"
+        booking.ended_at = datetime.now(timezone.utc)
         booking.location_sharing_consent = False
     db.commit()
     response = {"message": "Demo verification code created. Share it with your driver.", "expires_in_minutes": OTP_TTL_MINUTES}
@@ -560,8 +579,13 @@ def verify_otp(booking_id: int, payload: VerifyOtpInput, user: User = Depends(re
         booking.started_at = datetime.now(timezone.utc)
     if payload.kind == "delivery":
         booking.driver_id = user.id
-        booking.ended_at = datetime.now(timezone.utc)
+        booking.ended_at = booking.ended_at or datetime.now(timezone.utc)
         booking.location_sharing_consent = False
+    store_trip_pdf(booking, user, db, "delivery" if payload.kind == "delivery" else "loading")
+    if payload.kind == "start":
+        apply_demo_advance(booking, db)
+    else:
+        finalize_demo_payment(booking, user, db)
     db.commit()
     return booking_view(booking, db)
 
@@ -594,6 +618,9 @@ def simulate_payment(booking_id: int, kind: Literal["deposit", "prearrival", "se
     if booking.customer_id != user.id:
         raise HTTPException(status_code=404, detail="Booking not found")
     rows = list(db.scalars(select(Payment).where(Payment.booking_id == booking.id)))
+    auth = db.get(DemoAuthorization, booking.id)
+    if auth and auth.enabled:
+        raise HTTPException(status_code=409, detail="Automatic sandbox payment is enabled")
     if kind == "deposit":
         if booking.status not in {"accepted", "awaiting_loading", "loading_verified", "in_transit", "delivered"}:
             raise HTTPException(status_code=409, detail="A deposit is available after a driver accepts")
@@ -603,7 +630,7 @@ def simulate_payment(booking_id: int, kind: Literal["deposit", "prearrival", "se
     elif kind == "prearrival":
         if booking.status != "in_transit" or not any(row.kind == "deposit" for row in rows) or any(row.kind == "prearrival" for row in rows):
             raise HTTPException(status_code=409, detail="Advance required; pre-arrival payment available once during a trip")
-        amount = round(max(booking.fare - sum(row.amount for row in rows), 0), 2)
+        amount = round(max(booking.fare - sum(row.amount for row in rows if row.kind != "payout"), 0), 2)
     else:
         if booking.status != "completed":
             raise HTTPException(status_code=409, detail="Settlement is available after delivery verification")
@@ -636,6 +663,8 @@ def add_location(booking_id: int, payload: LocationInput, user: User = Depends(r
         recorded_at=datetime.now(timezone.utc),
     )
     db.add(location)
+    db.flush()
+    maybe_demo_prearrival(booking, user, db)
     db.commit()
     now = datetime.now(timezone.utc)
     status, age = tracking_status(booking, location, now)
@@ -989,12 +1018,16 @@ def trip_receipt(booking_id: int, user: User = Depends(current_user), db: Sessio
         raise HTTPException(status_code=404, detail="Booking not found")
     if booking.status not in {"loading_verified", "in_transit", "delivered", "completed"}:
         raise HTTPException(status_code=409, detail="Verify loading first")
+    return make_trip_pdf(booking)
+
+
+def make_trip_pdf(booking):
     lines = ["TruckLink - internal demo trip record", "Not an official transport or tax document",
              f"Tracking: {booking.tracking_number}", f"Pickup: {booking.pickup}", f"Destination: {booking.destination}",
              f"Cargo: {booking.goods_type}", f"Weight: {booking.weight_kg} kg", f"Status: {booking.status}",
              f"Estimated fare: INR {booking.fare}", f"Started: {booking.started_at}", f"Completed: {booking.ended_at}"]
     def escape_pdf(value):
-        return value.encode("ascii", "replace").decode().replace(chr(92), chr(92)*2).replace("(", chr(92)+"(").replace(")", chr(92)+")")
+        return value.encode("ascii", "replace").decode().replace(chr(13), " ").replace(chr(10), " ").replace(chr(92), chr(92)*2).replace("(", chr(92)+"(").replace(")", chr(92)+")")
     stream = ("BT /F1 11 Tf 45 790 Td " + " ".join(f"({escape_pdf(line[:100])}) Tj 0 -22 Td" for line in lines) + " ET").encode()
     objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>", b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>", b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", f"<< /Length {len(stream)} >>".encode()+b"\nstream\n"+stream+b"\nendstream"]
     pdf = bytearray(b"%PDF-1.4\n")
@@ -1014,3 +1047,196 @@ def driver_rating(booking_id: int, user: User = Depends(current_user), db: Sessi
         raise HTTPException(status_code=404, detail="Booking not found")
     ratings = list(db.scalars(select(TripFeedback.rating).join(FreightRequest, TripFeedback.booking_id == FreightRequest.id).where(FreightRequest.driver_id == booking.driver_id))) if booking.driver_id else []
     return {"count": len(ratings), "average": round(sum(ratings)/len(ratings), 2) if ratings else None}
+
+
+def store_trip_pdf(booking, user, db, stage):
+    filename = f"trucklink-{stage}-{booking.tracking_number}.pdf"
+    if db.scalar(select(Document).where(Document.booking_id == booking.id, Document.filename == filename)):
+        return
+    content = make_trip_pdf(booking).body
+    storage_name = f"{uuid.uuid4()}.pdf"
+    DOCUMENT_DIR.mkdir(parents=True, exist_ok=True)
+    (DOCUMENT_DIR / storage_name).write_bytes(content)
+    db.add(Document(id=str(uuid.uuid4()), booking_id=booking.id, owner_id=user.id,
+                    filename=filename, storage_name=storage_name, size_bytes=len(content)))
+
+
+def payment_rows(booking, db):
+    return list(db.scalars(select(Payment).where(Payment.booking_id == booking.id)))
+
+
+def record_demo_payment(booking, db, kind, paise):
+    if paise:
+        db.add(Payment(booking_id=booking.id, customer_id=booking.customer_id,
+                       driver_id=booking.driver_id, amount=paise / 100, kind=kind))
+        db.flush()
+
+
+def demo_fare(booking, km):
+    return staged_fare(booking.distance_km, km, RATE_PER_KM * VEHICLE_MULTIPLIERS[booking.vehicle_type], MINIMUM_FARE)
+
+
+def apply_demo_advance(booking, db):
+    auth = db.get(DemoAuthorization, booking.id)
+    if auth and auth.enabled and not any(p.kind == "deposit" for p in payment_rows(booking, db)):
+        record_demo_payment(booking, db, "deposit", demo_fare(booking, booking.distance_km)["advance_paise"])
+
+
+def maybe_demo_prearrival(booking, user, db):
+    auth = db.get(DemoAuthorization, booking.id)
+    if not auth or not auth.enabled:
+        return
+    rows = payment_rows(booking, db)
+    if any(p.kind == "prearrival" for p in rows):
+        return
+    meter = trip_meter(booking.id, user, db)
+    if meter["gps_gaps"] or meter["observed_km"] <= 0 or booking.distance_km - meter["observed_km"] > 10:
+        return
+    paid = round(sum(p.amount for p in rows if p.kind != "payout") * 100)
+    record_demo_payment(booking, db, "prearrival", max(0, demo_fare(booking, booking.distance_km)["estimate_paise"] - paid))
+
+
+def finalize_demo_payment(booking, user, db):
+    auth = db.get(DemoAuthorization, booking.id)
+    if not auth or not auth.enabled or auth.final_paise is not None:
+        return
+    meter = trip_meter(booking.id, user, db)
+    # No charge or payout on missing/uncertain distance. A demo review must reconcile it.
+    if meter["gps_gaps"] or meter["observed_km"] <= 0:
+        return
+    points = list(db.scalars(select(Location).where(Location.booking_id == booking.id).order_by(Location.id)))
+    if len(points) < 2 or not booking.started_at or not booking.ended_at:
+        return
+    if (utc_datetime(points[0].recorded_at)-utc_datetime(booking.started_at)).total_seconds() > 30 or (utc_datetime(booking.ended_at)-utc_datetime(points[-1].recorded_at)).total_seconds() > 30:
+        return
+    final = meter["fare_preview"]["final_paise"]
+    paid = round(sum(p.amount for p in payment_rows(booking, db) if p.kind != "payout") * 100)
+    record_demo_payment(booking, db, "adjustment", final - paid)
+    record_demo_payment(booking, db, "payout", final)
+    auth.final_paise = final
+    auth.payout_paise = final
+
+
+class AutoPayInput(BaseModel):
+    enabled: bool
+
+
+@app.post("/api/bookings/{booking_id}/demo-autopay")
+def demo_autopay(booking_id: int, payload: AutoPayInput, user: User = Depends(require_role("customer")), db: Session = Depends(get_db)):
+    booking = get_booking(booking_id, db)
+    if booking.customer_id != user.id:
+        raise HTTPException(status_code=404, detail="Booking not found")
+    if booking.status not in {"accepted", "awaiting_loading"}:
+        raise HTTPException(status_code=409, detail="Set demo consent before starting")
+    auth = db.get(DemoAuthorization, booking_id)
+    if not auth:
+        auth = DemoAuthorization(booking_id=booking_id)
+        db.add(auth)
+    auth.enabled = payload.enabled
+    db.flush()
+    if payload.enabled:
+        apply_demo_advance(booking, db)
+    db.commit()
+    return {"enabled": auth.enabled, "mode": "sandbox_no_money"}
+
+
+@app.get("/api/bookings/{booking_id}/demo-autopay")
+def demo_autopay_status(booking_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    booking = get_booking(booking_id, db)
+    if not is_booking_participant(booking, user):
+        raise HTTPException(status_code=404, detail="Booking not found")
+    auth = db.get(DemoAuthorization, booking_id)
+    return {"enabled": bool(auth and auth.enabled), "final_paise": auth.final_paise if auth else None,
+            "payout_paise": auth.payout_paise if auth else None, "mode": "sandbox_no_money",
+            "review_required": bool(auth and auth.enabled and booking.status == "completed" and auth.final_paise is None)}
+
+
+class DemoLoginInput(BaseModel):
+    identifier: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class DemoLoginVerify(BaseModel):
+    challenge_id: str = Field(max_length=36)
+    code: str = Field(pattern=r"^[0-9]{6}$")
+
+
+def sandbox_login_enabled():
+    if os.getenv("ENABLE_LOCAL_LOGIN_OTP", "false").lower() != "true":
+        raise HTTPException(status_code=404, detail="Local demo OTP is disabled")
+
+
+@app.post("/api/auth/demo-otp/request")
+def request_demo_login(payload: DemoLoginInput, db: Session = Depends(get_db)):
+    sandbox_login_enabled()
+    identifier = payload.identifier.strip()
+    users = list(db.scalars(select(User).where((User.email == identifier.lower()) | (User.phone == identifier)).limit(2)))
+    if len(users) != 1 or not verify_password(payload.password, users[0].password_hash):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    user = users[0]
+    for row in db.scalars(select(LoginChallenge).where(LoginChallenge.user_id == user.id, LoginChallenge.used == False)):
+        row.used = True
+    code = f"{secrets.randbelow(1000000):06d}"
+    challenge = str(uuid.uuid4())
+    digest = hmac.new(TOKEN_SECRET.encode(), f"{challenge}:{code}".encode(), hashlib.sha256).hexdigest()
+    db.add(LoginChallenge(id=challenge, user_id=user.id, digest=digest, expires_at=datetime.now(timezone.utc)+timedelta(minutes=5)))
+    db.commit()
+    return {"challenge_id": challenge, "demo_code": code, "mode": "local_demo_no_sms_or_email"}
+
+
+@app.post("/api/auth/demo-otp/verify")
+def verify_demo_login(payload: DemoLoginVerify, db: Session = Depends(get_db)):
+    sandbox_login_enabled()
+    row = db.get(LoginChallenge, payload.challenge_id)
+    if not row or row.used or row.attempts >= 5 or utc_datetime(row.expires_at) < datetime.now(timezone.utc):
+        raise HTTPException(status_code=401, detail="Invalid or expired challenge")
+    row.attempts += 1
+    digest = hmac.new(TOKEN_SECRET.encode(), f"{row.id}:{payload.code}".encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(row.digest, digest):
+        db.commit()
+        raise HTTPException(status_code=401, detail="Invalid code")
+    row.used = True
+    db.commit()
+    user = db.get(User, row.user_id)
+    return {"token": create_token(user), "user": user_view(user)}
+
+
+def require_admin(user: User = Depends(current_user)):
+    allowed = {x.strip().lower() for x in os.getenv("TRUCKLINK_ADMIN_EMAILS", "").split(",") if x.strip()}
+    # Never allow an unverified, self-registered email to become administrator.
+    ids = {x.strip() for x in os.getenv("TRUCKLINK_ADMIN_USER_IDS", "").split(",") if x.strip()}
+    if str(user.id) not in ids or user.email.lower() not in allowed:
+        raise HTTPException(status_code=403, detail="Administrator access required")
+    return user
+
+
+class AdminDecision(BaseModel):
+    status: Literal["approved", "rejected", "resolved"]
+    note: str = Field(min_length=3, max_length=1000)
+
+
+@app.get("/api/admin/review")
+def admin_review(user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    return {"disputes": [{"id": d.id, "booking_id": d.booking_id, "reason": d.reason, "status": d.status} for d in db.scalars(select(TripDispute).order_by(TripDispute.id.desc()).limit(100))],
+            "services": [{"id": d.id, "kind": d.kind, "user_id": d.user_id, **json.loads(d.data)} for d in db.scalars(select(DemoServiceRecord).where(DemoServiceRecord.kind.in_(["claim","verification"])).order_by(DemoServiceRecord.id.desc()).limit(100))]}
+
+
+@app.patch("/api/admin/review/{kind}/{record_id}")
+def admin_decision(kind: Literal["dispute", "service"], record_id: int, payload: AdminDecision, user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    if kind == "dispute":
+        row = db.get(TripDispute, record_id)
+        if not row or payload.status != "resolved" or row.status != "open":
+            raise HTTPException(status_code=409, detail="Open dispute required")
+        row.status = "resolved"
+        db.add(DemoServiceRecord(user_id=row.reporter_id, booking_id=row.booking_id, kind="dispute_resolution", data=json.dumps({"status":"resolved","note":payload.note,"admin_id":user.id})))
+    else:
+        row = db.get(DemoServiceRecord, record_id)
+        if not row or row.kind not in {"claim","verification"} or payload.status not in {"approved","rejected"}:
+            raise HTTPException(status_code=409, detail="Pending demo claim or verification required")
+        data = json.loads(row.data)
+        if data["status"] not in {"demo_review_requested","demo_claim_submitted"}:
+            raise HTTPException(status_code=409, detail="Already reviewed")
+        data.update(status="demo_"+payload.status, review_note=payload.note, reviewer_id=user.id)
+        row.data = json.dumps(data)
+    db.commit()
+    return {"status":payload.status,"mode":"sandbox"}
