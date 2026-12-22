@@ -691,7 +691,7 @@ function DriverServices({token}) {
     catch(e) {setResult(e.message)}
   }
   return <section className="panel"><h2>Driver services</h2>
-    {earnings && <p>Completed trips: {earnings.completed_trips} · Estimated gross: ₹{earnings.estimated_gross_rupees} · Real payouts: ₹0</p>}
+    {earnings && <p>Completed trips: {earnings.completed_trips} · Estimated gross: ₹{earnings.estimated_gross_rupees} · Sandbox payouts: ₹{earnings.sandbox_payout_rupees ?? 0} · Real payouts: ₹0</p>}
     <form onSubmit={e => {e.preventDefault(); void submit('fastag', Number(new FormData(e.currentTarget).get('amount')))}}><label>Demo FASTag recharge (₹)<input name="amount" type="number" min="100" max="10000" required /></label><button className="button button-outline">Record demo recharge</button></form>
     <button className="button button-outline" onClick={() => submit('verification')}>Request demo verification</button>
     <p role="status">{result}</p><p>Sandbox only. No toll balance or verified identity is issued.</p>
@@ -740,7 +740,7 @@ function TripExtras({booking,token,role}) {
     {autopay?.enabled && <p>Automatic sandbox payments enabled. {autopay.review_required?'Distance review required; no automatic final payout.':autopay.payout_paise!=null?`Demo payout ₹${autopay.payout_paise/100}`:''}</p>}
     {role==='customer' && booking.status==='open' && <form onSubmit={e=>{e.preventDefault();void post('/api/demo/services',{kind:'stops',booking_id:booking.id,stops:String(new FormData(e.currentTarget).get('stops')).split('\n').map(x=>x.trim()).filter(Boolean)})}}><label>Intermediate stops (one per line)<textarea name="stops" required maxLength="2000"/></label><button className="button button-outline">Save stops</button></form>}
     {services.filter(x=>x.kind==='stops').slice(0,1).map(x=><div key={x.id}><p>Stops: {x.stops.join(' → ')}</p>{role==='driver'&&<a target="_blank" rel="noreferrer" href={'https://www.google.com/maps/dir/?api=1&destination='+encodeURIComponent(booking.destination)+'&waypoints='+encodeURIComponent(x.stops.join('|'))+'&travelmode=driving'}>Open stops in external navigation</a>}</div>)}
-    {services.filter(x=>['insurance','claim','dispute_resolution'].includes(x.kind)).map(x=><p key={x.id}>{x.kind}: {x.status} {x.review_note||x.note||''}</p>)}
+    {services.filter(x=>['insurance','claim','dispute_resolution','mileage_review'].includes(x.kind)).map(x=><p key={x.id}>{x.kind}: {x.status} {x.review_note||x.note||''}</p>)}
     {booking.status==='in_transit' && 'Notification' in window && <button className="button button-outline" onClick={()=>Notification.requestPermission().catch(()=>{})}>Enable arrival notifications</button>}
     {rating && <p>Driver rating: {rating.average ?? 'Not rated'} ({rating.count} reviews)</p>}
     {booking.status==='in_transit' && eta && <p>Estimated remaining: {eta.remaining_estimated_km} km · ETA: {eta.eta_minutes ?? 'Unavailable'} {eta.eta_minutes != null && 'min'} {eta.near_estimated_arrival && '· Near estimated arrival'} ({eta.route_verified ? "configured road route" : "not road-routed"})</p>}
@@ -783,6 +783,7 @@ function AdminReview({token}) {
     try{await api(`/api/admin/review/${kind}/${id}`,{token,method:'PATCH',body:JSON.stringify(body)});setResult('Review recorded');void load()}catch(err){setResult(err.message)}
   }
   return <section className="panel"><h2>Administrative sandbox reviews</h2>
+    {(data.mileage || []).map(d=><form key={d.id} onSubmit={async e=>{e.preventDefault();const values=new FormData(e.currentTarget);try{await api(`/api/admin/mileage/${d.id}`,{token,method:'POST',body:JSON.stringify({reviewed_km:Number(values.get('km')),note:values.get('note')})});setResult('Sandbox mileage settlement recorded');void load()}catch(err){setResult(err.message)}}}><p>Mileage review: {d.tracking_number} · Estimated {d.estimated_km} km</p><label>Independently reviewed distance (km)<input name="km" type="number" min="0.001" max="10000" step="any" required/></label><label>Evidence and review reason<textarea name="note" minLength="10" maxLength="1000" required/></label><button className="button button-outline">Finalize simulated ledger</button></form>)}
     {data.disputes.map(d=><div key={d.id}><p>Dispute #{d.id}: {d.reason} — {d.status}</p>{d.status==='open'&&<form onSubmit={e=>decide(e,'dispute',d.id)}><input name="status" type="hidden" value="resolved"/><label>Resolution note<input name="note" required minLength="3"/></label><button>Resolve</button></form>}</div>)}
     {data.services.map(d=><div key={d.id}><p>{d.kind} #{d.id}: {d.status}</p>{['demo_review_requested','demo_claim_submitted'].includes(d.status)&&<form onSubmit={e=>decide(e,'service',d.id)}><select name="status"><option>approved</option><option>rejected</option></select><label>Review note<input name="note" required minLength="3"/></label><button>Record decision</button></form>}</div>)}
     <p role="status">{result}</p>
