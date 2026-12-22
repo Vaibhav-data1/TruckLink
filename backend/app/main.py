@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
@@ -140,6 +141,16 @@ class TripDispute(Base):
     reporter_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     reason: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(20), default="open")
+
+
+class DemoServiceRecord(Base):
+    __tablename__ = "demo_service_records"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    booking_id: Mapped[int | None] = mapped_column(ForeignKey("freight_requests.id"), nullable=True)
+    kind: Mapped[str] = mapped_column(String(32))
+    data: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(default=lambda: datetime.now(timezone.utc))
 
 
 def migrate_database(database_engine=engine):
@@ -322,7 +333,7 @@ def user_view(user: User) -> dict:
 def booking_view(booking: FreightRequest, db: Session) -> dict:
     driver = db.get(User, booking.driver_id) if booking.driver_id else None
     payment_rows = list(db.scalars(select(Payment).where(Payment.booking_id == booking.id)))
-    paid = sum(payment.amount for payment in payment_rows if payment.kind != "settlement")
+    paid = sum(payment.amount for payment in payment_rows if payment.kind != "payout")
     return {
         "id": booking.id,
         "customer_id": booking.customer_id,
@@ -478,7 +489,7 @@ def booking_detail(booking_id: int, user: User = Depends(current_user), db: Sess
 def accept_booking(booking_id: int, user: User = Depends(require_role("driver")), db: Session = Depends(get_db)):
     job = get_booking(booking_id, db)
     truck = db.scalar(select(Truck).where(Truck.driver_id == user.id))
-    if not truck or truck.capacity_kg < job.weight_kg:
+    if not truck or truck.capacity_kg < job.weight_kg or truck.vehicle_type != job.vehicle_type:
         raise HTTPException(status_code=409, detail="Vehicle capacity is insufficient")
     result = db.execute(
         update(FreightRequest)
@@ -570,7 +581,7 @@ def update_status(
 
 
 @app.post("/api/bookings/{booking_id}/payment")
-def simulate_payment(booking_id: int, kind: Literal["deposit", "settlement"], user: User = Depends(require_role("customer")), db: Session = Depends(get_db)):
+def simulate_payment(booking_id: int, kind: Literal["deposit", "prearrival", "settlement"], user: User = Depends(require_role("customer")), db: Session = Depends(get_db)):
     booking = get_booking(booking_id, db)
     if booking.customer_id != user.id:
         raise HTTPException(status_code=404, detail="Booking not found")
@@ -580,7 +591,11 @@ def simulate_payment(booking_id: int, kind: Literal["deposit", "settlement"], us
             raise HTTPException(status_code=409, detail="A deposit is available after a driver accepts")
         if any(row.kind == "deposit" for row in rows):
             raise HTTPException(status_code=409, detail="Deposit has already been recorded")
-        amount = round(booking.fare * 0.2, 2)
+        amount = min(booking.fare, staged_fare(booking.distance_km, booking.distance_km, RATE_PER_KM * VEHICLE_MULTIPLIERS[booking.vehicle_type], MINIMUM_FARE)["advance_paise"] / 100)
+    elif kind == "prearrival":
+        if booking.status != "in_transit" or not any(row.kind == "deposit" for row in rows) or any(row.kind == "prearrival" for row in rows):
+            raise HTTPException(status_code=409, detail="Advance required; pre-arrival payment available once during a trip")
+        amount = round(max(booking.fare - sum(row.amount for row in rows), 0), 2)
     else:
         if booking.status != "completed":
             raise HTTPException(status_code=409, detail="Settlement is available after delivery verification")
@@ -901,3 +916,91 @@ def arrival_estimate(booking_id: int, user: User = Depends(current_user), db: Se
     return {"remaining_estimated_km": round(remaining, 2), "eta_minutes": eta,
             "near_estimated_arrival": remaining <= 10 and not meter["gps_gaps"],
             "route_verified": False}
+
+
+class DemoServiceInput(BaseModel):
+    kind: Literal["fastag", "insurance", "claim", "verification", "stops"]
+    booking_id: int | None = None
+    amount: float | None = Field(default=None, gt=0, le=100000000)
+    coverage: Literal[50, 60] = 50
+    note: str = Field(default="", max_length=2000)
+    stops: list[str] = Field(default_factory=list, max_length=10)
+
+
+@app.post("/api/demo/services", status_code=201)
+def demo_service(payload: DemoServiceInput, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    booking = None
+    if payload.booking_id is not None:
+        booking = get_booking(payload.booking_id, db)
+        if not is_booking_participant(booking, user):
+            raise HTTPException(status_code=404, detail="Booking not found")
+    kind = payload.kind
+    data = {"mode": "sandbox", "status": "recorded"}
+    if kind in {"fastag", "verification"}:
+        if user.role != "driver" or booking is not None:
+            raise HTTPException(status_code=403, detail="Driver account service only")
+        if kind == "fastag":
+            if payload.amount is None or not 100 <= payload.amount <= 10000:
+                raise HTTPException(status_code=422, detail="Demo recharge must be 100 to 10000 rupees")
+            data["amount_rupees"] = payload.amount
+        else:
+            data["status"] = "demo_review_requested"
+    else:
+        if not booking or booking.customer_id != user.id:
+            raise HTTPException(status_code=403, detail="Customer booking required")
+        prior = list(db.scalars(select(DemoServiceRecord).where(DemoServiceRecord.booking_id == booking.id, DemoServiceRecord.user_id == user.id)))
+        if kind == "insurance":
+            if booking.status not in {"open", "accepted", "awaiting_loading"} or payload.amount is None or any(x.kind == kind for x in prior):
+                raise HTTPException(status_code=409, detail="One demo coverage selection before loading; cargo value required")
+            data.update(cargo_value_rupees=payload.amount, coverage_percent=payload.coverage, coverage_rupees=round(payload.amount * payload.coverage / 100, 2))
+        elif kind == "claim":
+            if booking.status not in {"delivered", "completed"} or not any(x.kind == "insurance" for x in prior) or not payload.note.strip():
+                raise HTTPException(status_code=409, detail="Demo coverage, delivery and claim description required")
+            data.update(status="demo_claim_submitted", note=payload.note)
+        else:
+            if booking.status != "open" or not payload.stops or any(not x.strip() or len(x) > 200 for x in payload.stops):
+                raise HTTPException(status_code=422, detail="Provide up to ten intermediate stops before acceptance")
+            data["stops"] = payload.stops
+    row = DemoServiceRecord(user_id=user.id, booking_id=payload.booking_id, kind=kind, data=json.dumps(data))
+    db.add(row)
+    db.commit()
+    return {"id": row.id, "kind": kind, **data}
+
+
+@app.get("/api/demo/services")
+def demo_services(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return [{"id": row.id, "booking_id": row.booking_id, "kind": row.kind, **json.loads(row.data)} for row in db.scalars(select(DemoServiceRecord).where(DemoServiceRecord.user_id == user.id).order_by(DemoServiceRecord.id.desc()).limit(100))]
+
+
+@app.get("/api/bookings/{booking_id}/receipt.pdf")
+def trip_receipt(booking_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    booking = get_booking(booking_id, db)
+    if not is_booking_participant(booking, user):
+        raise HTTPException(status_code=404, detail="Booking not found")
+    if booking.status not in {"loading_verified", "in_transit", "delivered", "completed"}:
+        raise HTTPException(status_code=409, detail="Verify loading first")
+    lines = ["TruckLink - internal demo trip record", "Not an official transport or tax document",
+             f"Tracking: {booking.tracking_number}", f"Pickup: {booking.pickup}", f"Destination: {booking.destination}",
+             f"Cargo: {booking.goods_type}", f"Weight: {booking.weight_kg} kg", f"Status: {booking.status}",
+             f"Estimated fare: INR {booking.fare}", f"Started: {booking.started_at}", f"Completed: {booking.ended_at}"]
+    def escape_pdf(value):
+        return value.encode("ascii", "replace").decode().replace(chr(92), chr(92)*2).replace("(", chr(92)+"(").replace(")", chr(92)+")")
+    stream = ("BT /F1 11 Tf 45 790 Td " + " ".join(f"({escape_pdf(line[:100])}) Tj 0 -22 Td" for line in lines) + " ET").encode()
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>", b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>", b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", f"<< /Length {len(stream)} >>".encode()+b"\nstream\n"+stream+b"\nendstream"]
+    pdf = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for index, obj in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf.extend(f"{index} 0 obj\n".encode()+obj+b"\nendobj\n")
+    xref = len(pdf)
+    pdf.extend(("xref\n0 6\n0000000000 65535 f \n"+"".join(f"{offset:010d} 00000 n \n" for offset in offsets[1:])+f"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").encode())
+    return Response(bytes(pdf), media_type="application/pdf", headers={"Content-Disposition": 'attachment; filename="trucklink-trip.pdf"'})
+
+
+@app.get("/api/bookings/{booking_id}/driver-rating")
+def driver_rating(booking_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    booking = get_booking(booking_id, db)
+    if not is_booking_participant(booking, user):
+        raise HTTPException(status_code=404, detail="Booking not found")
+    ratings = list(db.scalars(select(TripFeedback.rating).join(FreightRequest, TripFeedback.booking_id == FreightRequest.id).where(FreightRequest.driver_id == booking.driver_id))) if booking.driver_id else []
+    return {"count": len(ratings), "average": round(sum(ratings)/len(ratings), 2) if ratings else None}
