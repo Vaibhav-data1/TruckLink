@@ -114,6 +114,8 @@ class Location(Base):
     accuracy: Mapped[float | None] = mapped_column(Float, nullable=True)
     speed: Mapped[float | None] = mapped_column(Float, nullable=True)
     heading: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sample_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    captured_at: Mapped[datetime | None] = mapped_column(nullable=True)
     recorded_at: Mapped[datetime] = mapped_column(default=lambda: datetime.now(timezone.utc))
 
 
@@ -186,6 +188,8 @@ def migrate_database(database_engine=engine):
             "accuracy": "FLOAT",
             "speed": "FLOAT",
             "heading": "FLOAT",
+            "sample_id": "VARCHAR(36)",
+            "captured_at": "TIMESTAMP",
         },
     }
     with database_engine.begin() as connection:
@@ -195,6 +199,7 @@ def migrate_database(database_engine=engine):
             for name, definition in columns.items():
                 if name not in existing:
                     connection.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {name} {definition}"))
+        connection.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_location_sample ON locations (booking_id, sample_id)"))
         rows = connection.execute(
             text("SELECT id FROM freight_requests WHERE tracking_number IS NULL OR tracking_number = ''")
         ).scalars()
@@ -340,6 +345,8 @@ class LocationInput(BaseModel):
     accuracy: float | None = Field(default=None, ge=0, le=100000)
     speed: float | None = Field(default=None, ge=0, le=1000)
     heading: float | None = Field(default=None, ge=0, lt=360)
+    sample_id: str | None = Field(default=None, min_length=1, max_length=36)
+    captured_at: datetime | None = None
 
 
 class LocationConsentInput(BaseModel):
@@ -353,7 +360,9 @@ def user_view(user: User) -> dict:
 def booking_view(booking: FreightRequest, db: Session) -> dict:
     driver = db.get(User, booking.driver_id) if booking.driver_id else None
     payment_rows = list(db.scalars(select(Payment).where(Payment.booking_id == booking.id)))
-    paid = sum(payment.amount for payment in payment_rows if payment.kind != "payout")
+    paid = round(sum(payment.amount for payment in payment_rows if payment.kind != "payout"), 2)
+    auth = db.get(DemoAuthorization, booking.id)
+    final_fare = auth.final_paise / 100 if auth and auth.final_paise is not None else None
     return {
         "id": booking.id,
         "customer_id": booking.customer_id,
@@ -373,7 +382,8 @@ def booking_view(booking: FreightRequest, db: Session) -> dict:
         "tracking_number": booking.tracking_number,
         "location_sharing_consent": booking.location_sharing_consent,
         "paid": paid,
-        "balance": max(booking.fare - paid, 0),
+        "final_demo_fare": final_fare,
+        "balance": max((final_fare if final_fare is not None else booking.fare) - paid, 0),
         "created_at": booking.created_at.isoformat(),
     }
 
@@ -652,20 +662,23 @@ def add_location(booking_id: int, payload: LocationInput, user: User = Depends(r
         raise HTTPException(status_code=404, detail="Booking not found")
     if booking.status != "in_transit" or not booking.location_sharing_consent:
         raise HTTPException(status_code=409, detail="Location sharing is only available during your active trip")
-    location = Location(
-        booking_id=booking.id,
-        driver_id=user.id,
-        latitude=payload.latitude,
-        longitude=payload.longitude,
-        accuracy=payload.accuracy,
-        speed=payload.speed,
-        heading=payload.heading,
-        recorded_at=datetime.now(timezone.utc),
-    )
-    db.add(location)
-    db.flush()
-    maybe_demo_prearrival(booking, user, db)
-    db.commit()
+    now = datetime.now(timezone.utc)
+    captured = utc_datetime(payload.captured_at) if payload.captured_at else now
+    if captured > now + timedelta(seconds=5) or captured < now - timedelta(hours=1) or (booking.started_at and captured < utc_datetime(booking.started_at)):
+        raise HTTPException(status_code=422, detail="GPS capture time outside active trip window")
+    existing = db.scalar(select(Location).where(Location.booking_id == booking.id, Location.sample_id == payload.sample_id)) if payload.sample_id else None
+    if existing:
+        location = existing
+    else:
+        location = Location(
+            booking_id=booking.id, driver_id=user.id, latitude=payload.latitude,
+            longitude=payload.longitude, accuracy=payload.accuracy, speed=payload.speed,
+            heading=payload.heading, recorded_at=now, captured_at=captured, sample_id=payload.sample_id,
+        )
+        db.add(location)
+        db.flush()
+        maybe_demo_prearrival(booking, user, db)
+        db.commit()
     now = datetime.now(timezone.utc)
     status, age = tracking_status(booking, location, now)
     return {
@@ -850,12 +863,12 @@ def trip_meter(booking_id: int, user: User = Depends(current_user), db: Session 
     gaps = 0
     previous = None
     for point in db.scalars(select(Location).where(Location.booking_id == booking.id).order_by(Location.id)):
-        if point.accuracy is None or point.accuracy > 50:
+        if point.accuracy is None or point.accuracy > 50 or (point.speed is not None and point.speed > 45):
             gaps += 1
             previous = None
             continue
         if previous is not None:
-            seconds = (utc_datetime(point.recorded_at) - utc_datetime(previous.recorded_at)).total_seconds()
+            seconds = (utc_datetime(point.captured_at or point.recorded_at) - utc_datetime(previous.captured_at or previous.recorded_at)).total_seconds()
             segment = distance_metres(previous.latitude, previous.longitude, point.latitude, point.longitude)
             if seconds <= 0 or seconds > 30 or segment / seconds > 45:
                 gaps += 1
@@ -870,6 +883,7 @@ def trip_meter(booking_id: int, user: User = Depends(current_user), db: Session 
         elapsed = max(0, int((end - utc_datetime(booking.started_at)).total_seconds()))
     rate = RATE_PER_KM * VEHICLE_MULTIPLIERS[booking.vehicle_type]
     return {"truck_id": truck.id if truck else None, "observed_km": round(metres / 1000, 3),
+            "gps_review_required": bool(gaps),
             "elapsed_seconds": elapsed, "gps_gaps": gaps,
             "fare_preview": staged_fare(booking.distance_km, metres / 1000, rate, MINIMUM_FARE),
             "billing_authoritative": False, "payment_mode": "preview_only"}
@@ -1008,7 +1022,11 @@ def demo_service(payload: DemoServiceInput, user: User = Depends(current_user), 
 
 @app.get("/api/demo/services")
 def demo_services(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return [{"id": row.id, "booking_id": row.booking_id, "kind": row.kind, **json.loads(row.data)} for row in db.scalars(select(DemoServiceRecord).where(DemoServiceRecord.user_id == user.id).order_by(DemoServiceRecord.id.desc()).limit(100))]
+    rows = list(db.scalars(select(DemoServiceRecord).where(DemoServiceRecord.user_id == user.id).order_by(DemoServiceRecord.id.desc()).limit(100)))
+    if user.role == "driver":
+        booking_ids = select(FreightRequest.id).where(FreightRequest.driver_id == user.id)
+        rows += list(db.scalars(select(DemoServiceRecord).where(DemoServiceRecord.kind == "stops", DemoServiceRecord.booking_id.in_(booking_ids)).order_by(DemoServiceRecord.id.desc()).limit(100)))
+    return [{"id": row.id, "booking_id": row.booking_id, "kind": row.kind, **json.loads(row.data)} for row in rows]
 
 
 @app.get("/api/bookings/{booking_id}/receipt.pdf")
@@ -1105,7 +1123,7 @@ def finalize_demo_payment(booking, user, db):
     if meter["gps_gaps"] or meter["observed_km"] <= 0:
         return
     points = list(db.scalars(select(Location).where(Location.booking_id == booking.id).order_by(Location.id)))
-    if len(points) < 2 or not booking.started_at or not booking.ended_at:
+    if len(points) < 2 or not booking.started_at or not booking.ended_at or any(p.captured_at and abs((utc_datetime(p.recorded_at)-utc_datetime(p.captured_at)).total_seconds()) > 30 for p in points):
         return
     if (utc_datetime(points[0].recorded_at)-utc_datetime(booking.started_at)).total_seconds() > 30 or (utc_datetime(booking.ended_at)-utc_datetime(points[-1].recorded_at)).total_seconds() > 30:
         return
