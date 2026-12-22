@@ -24,7 +24,9 @@ async function api(path, { token, ...options } = {}) {
   const response = await fetch(`${API}${path}`, { ...options, headers })
   if (!response.ok) {
     const body = await response.json().catch(() => ({}))
-    throw new Error(body.detail || 'Something went wrong. Please try again.')
+    const issue = new Error(typeof body.detail === 'string' ? body.detail : 'Something went wrong. Please try again.')
+    issue.status = response.status
+    throw issue
   }
   return response.status === 204 ? null : response.json()
 }
@@ -163,6 +165,11 @@ function App() {
   }, [])
   useEffect(() => { refresh() }, [refresh])
   useEffect(() => {
+    if (!token) return
+    const timer = setInterval(() => { if (document.visibilityState === 'visible') void refresh() }, 15000)
+    return () => clearInterval(timer)
+  }, [token, refresh])
+  useEffect(() => {
     if (!token) { setProfile(null); return }
     api('/api/auth/me', { token }).then(setProfile).catch((issue) => problem(issue.message))
   }, [token])
@@ -291,11 +298,6 @@ function App() {
     return () => { alive = false; clearInterval(timer) }
   }, [token, userRole, page, bookings])
   const available = useMemo(() => bookings.filter((b) => b.status === 'open'), [bookings])
-  useEffect(() => {
-    if (!token || userRole !== 'driver' || !voice) return
-    const timer = setInterval(() => { if (document.visibilityState === 'visible') void refresh() }, 15000)
-    return () => clearInterval(timer)
-  }, [token, userRole, voice, refresh])
   useEffect(() => {
     if (!token || userRole !== 'driver' || !voice || page !== 'market') return
     const fresh = available.filter(job => !announcedLoads.current.has(job.id))
@@ -460,7 +462,7 @@ function App() {
     announcedLoads.current.clear()
     window.speechSynthesis?.cancel()
     localStorage.removeItem('trucklink-session')
-    setSession(null); setSelected(null); setPage('home')
+    setSession(null); setSelected(null); setBookings([]); setLocationData(null); setRoutePoints([]); setDocumentState({bookingId:null,documents:[]}); setPage('home')
     say('Signed out. Offline documents remain saved on this device.')
   }
 
