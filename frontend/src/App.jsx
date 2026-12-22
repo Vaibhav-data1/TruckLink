@@ -339,7 +339,7 @@ function App() {
     try {
       const result = await api('/api/bookings', {
         token, method: 'POST',
-        body: JSON.stringify({ ...data, weight_kg: Number(data.weight_kg), distance_km: Number(data.distance_km) }),
+        body: JSON.stringify({ ...data, weight_kg: Number(data.weight_kg), distance_km: Number(data.distance_km), ...Object.fromEntries(["pickup_lat","pickup_lon","destination_lat","destination_lon"].map(k=>[k,data[k]?.trim()?Number(data[k]):null])) }),
       })
       await refresh()
       setSelected(result)
@@ -557,6 +557,7 @@ function CreateBooking({ onSubmit, estimate }) {
   return <div className="page-wrap narrow"><div className="page-heading"><div><span className="eyebrow">NEW TRANSPORT REQUEST</span><h1>Where should we go?</h1><p>Add your load details to get an upfront estimate.</p></div></div>
     <form className="panel form-stack" onSubmit={onSubmit}><div className="form-title"><b>1</b><span><strong>Trip details</strong><small>Use a town, city, or full address</small></span></div>
       <label>Pickup location<input name="pickup" minLength="2" required placeholder="e.g. Pune, Maharashtra" /></label><label>Destination<input name="destination" minLength="2" required placeholder="e.g. Mumbai, Maharashtra" /></label>
+      <details><summary>Optional map coordinates for matching and route estimates</summary><div className="form-grid">{[['pickup_lat','Pickup latitude',90],['pickup_lon','Pickup longitude',180],['destination_lat','Destination latitude',90],['destination_lon','Destination longitude',180]].map(([name,label,limit])=><label key={name}>{label}<input name={name} type="number" min={-limit} max={limit} step="any"/></label>)}</div></details>
       <div className="form-grid"><label>Estimated distance (km)<input name="distance_km" type="number" min="1" max="5000" value={distance} onChange={(e) => setDistance(e.target.value)} required /><small>Estimate only — confirm before booking.</small></label><label>Truck type<select name="vehicle_type" value={vehicle} onChange={(e) => setVehicle(e.target.value)}><option value="mini">Mini truck</option><option value="pickup">Pickup</option><option value="truck">Truck</option><option value="heavy">Heavy truck</option></select></label></div>
       <div className="form-title spaced"><b>2</b><span><strong>What are you moving?</strong><small>Help drivers check their truck capacity</small></span></div><div className="form-grid"><label>Goods type<input name="goods_type" required placeholder="e.g. Furniture, produce" /></label><label>Cargo weight (kg)<input name="weight_kg" type="number" min="1" max="100000" required placeholder="e.g. 1200" /></label></div>
       <label>Extra details <span className="optional">(optional)</span><textarea name="description" rows="3" maxLength="2000" placeholder="Loading notes or handling instructions" /></label>
@@ -566,7 +567,7 @@ function CreateBooking({ onSubmit, estimate }) {
 
 function Marketplace({ jobs, onAccept, onSelect }) {
   return <div className="page-wrap"><div className="page-heading"><div><span className="eyebrow">AVAILABLE FREIGHT</span><h1>Find your next load.</h1><p>Review trip details and fare before you accept.</p></div><span className="count-pill">{jobs.length} available</span></div>
-    {jobs.length ? <div className="job-grid">{jobs.map((job) => <article className="job-card" key={job.id}><div className="job-top"><span className="status-tag status-open">OPEN JOB</span><strong>₹{job.fare.toLocaleString('en-IN')}</strong></div><RouteText booking={job} /><div className="job-meta"><span>{job.distance_km} km</span><span>{job.goods_type}</span><span>{job.weight_kg.toLocaleString('en-IN')} kg</span></div>{job.return_load_candidate && <p>Potential return load</p>}{job.description && <p>{job.description}</p>}<div className="job-actions"><button className="button button-primary" onClick={() => onAccept(job)}>Accept job</button><button className="button button-outline" onClick={() => onSelect(job)}>Details</button></div></article>)}</div> : <div className="empty-card"><h3>No open loads right now</h3><p>New customer requests show up here. Check back soon.</p></div>}
+    {jobs.length ? <div className="job-grid">{jobs.map((job) => <article className="job-card" key={job.id}><div className="job-top"><span className="status-tag status-open">OPEN JOB</span><strong>₹{job.fare.toLocaleString('en-IN')}</strong></div><RouteText booking={job} /><div className="job-meta"><span>{job.distance_km} km</span><span>{job.goods_type}</span><span>{job.weight_kg.toLocaleString('en-IN')} kg</span></div>{job.return_load_candidate && <p>Potential return load {job.return_pickup_km != null && `· ${job.return_pickup_km} km straight-line from previous drop-off`}</p>}{job.description && <p>{job.description}</p>}<div className="job-actions"><button className="button button-primary" onClick={() => onAccept(job)}>Accept job</button><button className="button button-outline" onClick={() => onSelect(job)}>Details</button></div></article>)}</div> : <div className="empty-card"><h3>No open loads right now</h3><p>New customer requests show up here. Check back soon.</p></div>}
   </div>
 }
 
@@ -621,6 +622,7 @@ function BookingDetail({
       {customer && booking.status === 'accepted' && booking.balance > 0 && <button className="button button-outline button-wide" onClick={() => perform(`/api/bookings/${booking.id}/payment?kind=deposit`, { method: 'POST' }, 'Demo payment recorded. No money was transferred.')}>Simulate rounded advance</button>}
       {customer && booking.status === 'in_transit' && booking.balance > 0 && <button className="button button-outline" onClick={() => perform(`/api/bookings/${booking.id}/payment?kind=prearrival`, {method:'POST'}, 'Demo remaining estimate recorded.')}>Simulate pre-arrival payment</button>}
       {customer && booking.status === 'completed' && booking.balance > 0 && <button className="button button-primary button-wide" onClick={() => perform(`/api/bookings/${booking.id}/payment?kind=settlement`, { method: 'POST' }, 'Demo settlement recorded. No money was transferred.')}>Simulate final settlement</button>}
+      {booking.final_demo_fare != null && <p>Final simulated distance fare: ₹{booking.final_demo_fare}</p>}
       <div className="demo-label">ACADEMIC DEMO · NO MONEY TRANSFERRED</div>
     </section>
     {!['open', 'cancelled'].includes(booking.status) && <section className="panel map-panel">
@@ -638,7 +640,7 @@ function BookingDetail({
       <p className="fine-print">Location access requires HTTPS (localhost is allowed). Browser backgrounding and battery-saving modes may pause GPS updates.</p>
     </section>}
     {booking.status !== 'cancelled' && <section className="panel"><div className="section-heading"><div><h2>Trip documents</h2><p>Upload a PDF and save it on this device for offline access.</p></div></div><form className="upload-row" onSubmit={onUpload}><input name="file" type="file" accept="application/pdf,.pdf" required /><button className="button button-outline">Upload PDF</button></form>
-      {documents.map((doc) => <div className="document-row" key={doc.id}><strong>▤ &nbsp;{doc.filename}</strong><button className="text-button" onClick={() => saveOffline(doc)}>Save offline ↓</button><a href={`${API}${doc.download_url}`} target="_blank" rel="noreferrer">Open</a></div>)}
+      {documents.map((doc) => <div className="document-row" key={doc.id}><strong>▤ &nbsp;{doc.filename}</strong><button className="text-button" onClick={() => saveOffline(doc)}>Save offline ↓</button><button className="text-button" onClick={() => saveOffline(doc)}>Download to offline library</button></div>)}
     </section>}
     </div></div>
 }
@@ -735,11 +737,11 @@ function TripExtras({booking,token,role}) {
     {role==='customer' && ['accepted','awaiting_loading'].includes(booking.status) && <label><input type="checkbox" checked={!!autopay?.enabled} onChange={e=>post(base+'/demo-autopay',{enabled:e.target.checked})}/> Authorize automatic demo payments (no money moves)</label>}
     {autopay?.enabled && <p>Automatic sandbox payments enabled. {autopay.review_required?'Distance review required; no automatic final payout.':autopay.payout_paise!=null?`Demo payout ₹${autopay.payout_paise/100}`:''}</p>}
     {role==='customer' && booking.status==='open' && <form onSubmit={e=>{e.preventDefault();void post('/api/demo/services',{kind:'stops',booking_id:booking.id,stops:String(new FormData(e.currentTarget).get('stops')).split('\n').map(x=>x.trim()).filter(Boolean)})}}><label>Intermediate stops (one per line)<textarea name="stops" required maxLength="2000"/></label><button className="button button-outline">Save stops</button></form>}
-    {services.filter(x=>x.kind==='stops').slice(0,1).map(x=><p key={x.id}>Stops: {x.stops.join(' → ')}</p>)}
+    {services.filter(x=>x.kind==='stops').slice(0,1).map(x=><div key={x.id}><p>Stops: {x.stops.join(' → ')}</p>{role==='driver'&&<a target="_blank" rel="noreferrer" href={'https://www.google.com/maps/dir/?api=1&destination='+encodeURIComponent(booking.destination)+'&waypoints='+encodeURIComponent(x.stops.join('|'))+'&travelmode=driving'}>Open stops in external navigation</a>}</div>)}
     {services.filter(x=>['insurance','claim','dispute_resolution'].includes(x.kind)).map(x=><p key={x.id}>{x.kind}: {x.status} {x.review_note||x.note||''}</p>)}
     {booking.status==='in_transit' && 'Notification' in window && <button className="button button-outline" onClick={()=>Notification.requestPermission().catch(()=>{})}>Enable arrival notifications</button>}
     {rating && <p>Driver rating: {rating.average ?? 'Not rated'} ({rating.count} reviews)</p>}
-    {booking.status==='in_transit' && eta && <p>Estimated remaining: {eta.remaining_estimated_km} km · ETA: {eta.eta_minutes ?? 'Unavailable'} {eta.eta_minutes != null && 'min'} {eta.near_estimated_arrival && '· Near estimated arrival'} (not road-routed)</p>}
+    {booking.status==='in_transit' && eta && <p>Estimated remaining: {eta.remaining_estimated_km} km · ETA: {eta.eta_minutes ?? 'Unavailable'} {eta.eta_minutes != null && 'min'} {eta.near_estimated_arrival && '· Near estimated arrival'} ({eta.route_verified ? "configured road route" : "not road-routed"})</p>}
     {['in_transit','delivered','completed','loading_verified'].includes(booking.status) && <button className="button button-outline" onClick={receipt}>Download internal trip PDF</button>}
     {role==='customer' && booking.status==='completed' && <form onSubmit={e=>{e.preventDefault();const d=new FormData(e.currentTarget);void post(base+'/feedback',{rating:Number(d.get('rating')),comment:d.get('comment')})}}><label>Rate driver<select name="rating">{[5,4,3,2,1].map(n=><option key={n}>{n}</option>)}</select></label><label>Review<textarea name="comment" maxLength="1000"/></label><button className="button button-outline">Submit review</button></form>}
     <form onSubmit={e=>{e.preventDefault();void post(base+'/disputes',{reason:new FormData(e.currentTarget).get('reason')})}}><label>Report a dispute<textarea name="reason" minLength="10" maxLength="2000" required/></label><button className="button button-outline">Submit dispute</button></form>
