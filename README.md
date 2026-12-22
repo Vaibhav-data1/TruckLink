@@ -8,7 +8,7 @@ TruckLink is an academic freight-booking platform with customer and driver accou
 - **Branch / section:** CSE (Data Science), DS-A
 - **Semester / batch:** 3rd semester, 2025–2029
 - **Guide:** Amla Vaidhya Ma'am
-- **Team:** Harshit Yadav (0905CD251035), Devraj Singh Rathore (0905CD251025), Dushyant Singh Sikarwar (0905CD251028)
+- **Team:** Harshit Yadav, Devraj Singh Rathore, Dushyant Singh Sikarwar
 - **Presentation responsibilities:** Harshit — architecture, backend and database; Devraj — frontend and user experience; Dushyant — GPS tracking, maps and testing
 
 ## Features
