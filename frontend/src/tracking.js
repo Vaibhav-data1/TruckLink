@@ -17,11 +17,14 @@ export function startLiveTracking({
   onLocation,
   onError,
   intervalMs = TRACKING_INTERVAL_MS,
+  queueOffline = false,
   setIntervalFn = globalThis.setInterval,
   clearIntervalFn = globalThis.clearInterval,
 }) {
   if (!geolocation?.watchPosition) throw new Error('This device does not support GPS location sharing.')
   let latest = null
+  const pending = []
+  let queuedId = null
   let inFlight = false
   let stopped = false
   let watchId
@@ -31,6 +34,8 @@ export function startLiveTracking({
   const stop = () => {
     if (stopped) return
     stopped = true
+    pending.length = 0
+    latest = null
     if (timerId !== undefined) clearIntervalFn(timerId)
     if (watchId !== undefined) geolocation.clearWatch(watchId)
     requestController?.abort()
@@ -46,12 +51,21 @@ export function startLiveTracking({
   }
 
   const tick = async () => {
-    if (stopped || inFlight || !latest) return
+    if (stopped || inFlight || (!latest && !pending.length)) return
+    if (queueOffline && latest && latest.sample_id !== queuedId) {
+      queuedId = latest.sample_id
+      pending.push(latest)
+      if (pending.length > 1200) pending.shift()
+    }
+    while (pending.length && Date.now() - Date.parse(pending[0].captured_at) > 3600000) pending.shift()
+    const point = queueOffline ? pending[0] : latest
+    if (!point) return
     inFlight = true
     requestController = new AbortController()
     try {
-      const result = await send(latest, requestController.signal)
-      if (!stopped) onLocation?.(result, latest)
+      const result = await send(point, requestController.signal)
+      if (queueOffline) pending.shift()
+      if (!stopped) onLocation?.(result, point)
     } catch (error) {
       if (!stopped && error?.name !== 'AbortError') onError?.(error)
     } finally {
@@ -72,6 +86,7 @@ export function startLiveTracking({
       accuracy: Number.isFinite(accuracy) ? accuracy : null,
       speed: Number.isFinite(speed) ? speed : null,
       heading: Number.isFinite(heading) ? heading : null,
+      ...(queueOffline ? {sample_id: globalThis.crypto.randomUUID(), captured_at: new Date(position.timestamp || Date.now()).toISOString()} : {}),
     }
   }, onGpsError, { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 })
   timerId = setIntervalFn(tick, intervalMs)
