@@ -122,6 +122,8 @@ function App() {
   const [documentState, setDocumentState] = useState({ bookingId: null, documents: [] })
   const [meter, setMeter] = useState(null)
   const [voice, setVoice] = useState(false)
+  const [voiceLanguage, setVoiceLanguage] = useState('en-IN')
+  const announcedLoads = useRef(new Set())
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const [online, setOnline] = useState(navigator.onLine)
@@ -270,13 +272,26 @@ function App() {
     if (!('speechSynthesis' in window)) return
     window.speechSynthesis.cancel()
     const utterance = new SpeechSynthesisUtterance(message)
-    utterance.lang = 'en-IN'
+    utterance.lang = voiceLanguage
     window.speechSynthesis.speak(utterance)
   }
 
   const active = useMemo(() => bookings.filter((b) => !['completed', 'cancelled'].includes(b.status)), [bookings])
   const complete = useMemo(() => bookings.filter((b) => b.status === 'completed'), [bookings])
   const available = useMemo(() => bookings.filter((b) => b.status === 'open'), [bookings])
+  useEffect(() => {
+    if (!token || userRole !== 'driver' || !voice) return
+    const timer = setInterval(() => { if (document.visibilityState === 'visible') void refresh() }, 15000)
+    return () => clearInterval(timer)
+  }, [token, userRole, voice, refresh])
+  useEffect(() => {
+    if (!token || userRole !== 'driver' || !voice || page !== 'market') return
+    const fresh = available.filter(job => !announcedLoads.current.has(job.id))
+    if (!fresh.length) return
+    fresh.forEach(job => announcedLoads.current.add(job.id))
+    const job = fresh[0]
+    speak(voiceLanguage === 'hi-IN' ? `नया माल: ${job.goods_type}, ${job.pickup} से ${job.destination}, किराया ${job.fare} रुपये` : `New load: ${job.goods_type}, from ${job.pickup} to ${job.destination}, fare ${job.fare} rupees`)
+  }, [available, voice, voiceLanguage, token, userRole, page])
   const estimate = (km, type) => Math.max(500, Math.round(Number(km || 0) * RATE * FACTOR[type || 'truck']))
   const selectBooking = (booking) => { setSelected(booking); setPage('booking') }
 
@@ -302,7 +317,7 @@ function App() {
       setSession(result)
       setPage('dashboard')
       say(`Welcome, ${result.user.name}!`)
-      if (voice) speak(`Welcome to TruckLink, ${result.user.name}`)
+      if (voice) speak(voiceLanguage === "hi-IN" ? `ट्रकलिंक में आपका स्वागत है, ${result.user.name}` : `Welcome to TruckLink, ${result.user.name}`)
     } catch (issue) { problem(issue.message) }
   }
 
@@ -428,6 +443,8 @@ function App() {
         token, method: 'POST', body: JSON.stringify({ consent: false }), keepalive: true,
       }).catch((issue) => console.error('Could not revoke location consent during sign out:', issue))
     }
+    announcedLoads.current.clear()
+    window.speechSynthesis?.cancel()
     localStorage.removeItem('trucklink-session')
     setSession(null); setSelected(null); setPage('home')
     say('Signed out. Offline documents remain saved on this device.')
@@ -450,6 +467,7 @@ function App() {
     </header>
     <div style={{padding: '8px 16px'}}>
       <label><input type="checkbox" checked={voice} onChange={e => { setVoice(e.target.checked); if (!e.target.checked) window.speechSynthesis?.cancel() }} /> Voice assistance</label>
+      <label> Voice language <select value={voiceLanguage} onChange={e => setVoiceLanguage(e.target.value)}><option value="en-IN">English</option><option value="hi-IN">हिन्दी</option></select></label>
       {voice && session?.user.role === 'driver' && available.length > 0 && <button className="button button-small" onClick={() => speak(available.map(job => `${job.goods_type}, from ${job.pickup} to ${job.destination}, fare ${job.fare} rupees`).join('. '))}>Read available loads</button>}
     </div>
     {page === 'booking' && meter?.bookingId === selectedBookingId && meter && <section style={{padding: '16px'}} aria-label="Trip meter">
