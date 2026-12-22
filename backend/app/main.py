@@ -79,6 +79,7 @@ class FreightRequest(Base):
     vehicle_type: Mapped[str] = mapped_column(String(20), default="truck")
     status: Mapped[str] = mapped_column(String(24), default="open", index=True)
     otp_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    otp_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     otp_kind: Mapped[str | None] = mapped_column(String(12), nullable=True)
     otp_expires_at: Mapped[datetime | None] = mapped_column(nullable=True)
     tracking_number: Mapped[str] = mapped_column(String(24), nullable=False, default=generate_tracking_number)
@@ -159,6 +160,7 @@ def migrate_database(database_engine=engine):
         "freight_requests": {
             "tracking_number": "VARCHAR(24)",
             "started_at": "TIMESTAMP",
+            "otp_attempts": "INTEGER NOT NULL DEFAULT 0",
             "ended_at": "TIMESTAMP",
             "location_sharing_consent": "BOOLEAN NOT NULL DEFAULT FALSE",
         },
@@ -513,6 +515,7 @@ def issue_otp(booking_id: int, payload: OtpInput, user: User = Depends(require_r
         raise HTTPException(status_code=409, detail="This trip is not ready for verification")
     code = f"{secrets.randbelow(1_000_000):06d}"
     booking.otp_hash = hmac.new(TOKEN_SECRET.encode(), f"{booking.id}:{payload.kind}:{code}".encode(), hashlib.sha256).hexdigest()
+    booking.otp_attempts = 0
     booking.otp_kind = payload.kind
     booking.otp_expires_at = datetime.now(timezone.utc) + timedelta(minutes=OTP_TTL_MINUTES)
     if payload.kind == "start":
@@ -541,8 +544,13 @@ def verify_otp(booking_id: int, payload: VerifyOtpInput, user: User = Depends(re
         expires = expires.replace(tzinfo=timezone.utc)
     if expires < datetime.now(timezone.utc):
         raise HTTPException(status_code=400, detail="Verification code expired. Ask the customer for a new one.")
+    if booking.otp_attempts >= 5:
+        raise HTTPException(status_code=429, detail="Request a fresh verification code")
     if not hmac.compare_digest(booking.otp_hash, hmac.new(TOKEN_SECRET.encode(), f"{booking.id}:{payload.kind}:{payload.code}".encode(), hashlib.sha256).hexdigest()):
+        booking.otp_attempts += 1
+        db.commit()
         raise HTTPException(status_code=400, detail="Verification code is incorrect")
+    booking.otp_attempts = 0
     booking.otp_hash = None
     booking.otp_kind = None
     booking.otp_expires_at = None
@@ -750,7 +758,7 @@ async def upload_document(
 ):
     booking = get_booking(booking_id, db)
     can_view_booking(booking, user)
-    if user.role == "driver" and booking.driver_id != user.id:
+    if not is_booking_participant(booking, user):
         raise HTTPException(status_code=404, detail="Booking not found")
     if not file.filename or not file.filename.lower().endswith(".pdf") or file.content_type not in {"application/pdf", "application/octet-stream"}:
         raise HTTPException(status_code=415, detail="Upload a PDF document")
@@ -778,7 +786,8 @@ async def upload_document(
 @app.get("/api/bookings/{booking_id}/documents")
 def list_documents(booking_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     booking = get_booking(booking_id, db)
-    can_view_booking(booking, user)
+    if not is_booking_participant(booking, user):
+        raise HTTPException(status_code=404, detail="Booking not found")
     return [
         {"id": item.id, "filename": item.filename, "size_bytes": item.size_bytes, "download_url": f"/api/documents/{item.id}"}
         for item in db.scalars(select(Document).where(Document.booking_id == booking.id))
@@ -793,7 +802,8 @@ def download_document(document_id: str, user: User = Depends(current_user), db: 
     if not document:
         raise HTTPException(status_code=404, detail="Document not found")
     booking = get_booking(document.booking_id, db)
-    can_view_booking(booking, user)
+    if not is_booking_participant(booking, user):
+        raise HTTPException(status_code=404, detail="Document not found")
     path = DOCUMENT_DIR / document.storage_name
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Document file is not available")
