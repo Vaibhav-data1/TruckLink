@@ -58,14 +58,23 @@ export function startLiveTracking({
       if (pending.length > 1200) pending.shift()
     }
     while (pending.length && Date.now() - Date.parse(pending[0].captured_at) > 3600000) pending.shift()
-    const point = queueOffline ? pending[0] : latest
-    if (!point) return
+    if (queueOffline ? !pending.length : !latest) return
     inFlight = true
     requestController = new AbortController()
     try {
-      const result = await send(point, requestController.signal)
-      if (queueOffline) pending.shift()
-      if (!stopped) onLocation?.(result, point)
+      const count = queueOffline ? Math.min(pending.length, 8) : 1
+      for (let index = 0; index < count && !stopped; index++) {
+        const point = queueOffline ? pending[0] : latest
+        if (!point) break
+        try {
+          const result = await send(point, requestController.signal)
+          if (queueOffline) pending.shift()
+          if (!stopped) onLocation?.(result, point)
+        } catch (error) {
+          if (queueOffline && error?.status === 422) {pending.shift();continue}
+          throw error
+        }
+      }
     } catch (error) {
       if (!stopped && error?.name !== 'AbortError') onError?.(error)
     } finally {
