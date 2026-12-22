@@ -497,11 +497,11 @@ def issue_otp(booking_id: int, payload: OtpInput, user: User = Depends(require_r
     booking = get_booking(booking_id, db)
     if booking.customer_id != user.id:
         raise HTTPException(status_code=404, detail="Booking not found")
-    valid_status = booking.status in ({"accepted"} if payload.kind == "start" else {"in_transit"})
+    valid_status = booking.status in ({"accepted", "awaiting_loading"} if payload.kind == "start" else {"in_transit", "delivered"})
     if not valid_status:
         raise HTTPException(status_code=409, detail="This trip is not ready for verification")
     code = f"{secrets.randbelow(1_000_000):06d}"
-    booking.otp_hash = hashlib.sha256(code.encode()).hexdigest()
+    booking.otp_hash = hmac.new(TOKEN_SECRET.encode(), f"{booking.id}:{payload.kind}:{code}".encode(), hashlib.sha256).hexdigest()
     booking.otp_kind = payload.kind
     booking.otp_expires_at = datetime.now(timezone.utc) + timedelta(minutes=OTP_TTL_MINUTES)
     if payload.kind == "start":
@@ -530,12 +530,15 @@ def verify_otp(booking_id: int, payload: VerifyOtpInput, user: User = Depends(re
         expires = expires.replace(tzinfo=timezone.utc)
     if expires < datetime.now(timezone.utc):
         raise HTTPException(status_code=400, detail="Verification code expired. Ask the customer for a new one.")
-    if not hmac.compare_digest(booking.otp_hash, hashlib.sha256(payload.code.encode()).hexdigest()):
+    if not hmac.compare_digest(booking.otp_hash, hmac.new(TOKEN_SECRET.encode(), f"{booking.id}:{payload.kind}:{payload.code}".encode(), hashlib.sha256).hexdigest()):
         raise HTTPException(status_code=400, detail="Verification code is incorrect")
     booking.otp_hash = None
     booking.otp_kind = None
     booking.otp_expires_at = None
     booking.status = "loading_verified" if payload.kind == "start" else "completed"
+    if payload.kind == "start":
+        booking.status = "in_transit"
+        booking.started_at = datetime.now(timezone.utc)
     if payload.kind == "delivery":
         booking.driver_id = user.id
         booking.ended_at = datetime.now(timezone.utc)
@@ -872,3 +875,29 @@ def matching_loads(user: User = Depends(require_role("driver")), db: Session = D
     last = db.scalar(select(FreightRequest).where(FreightRequest.driver_id == user.id, FreightRequest.status == "completed").order_by(FreightRequest.id.desc()).limit(1))
     jobs = list(db.scalars(select(FreightRequest).where(FreightRequest.status == "open", FreightRequest.weight_kg <= truck.capacity_kg, FreightRequest.vehicle_type == truck.vehicle_type)))
     return sorted([{**booking_view(job, db), "return_load_candidate": bool(last and job.pickup.strip().casefold() == last.destination.strip().casefold())} for job in jobs], key=lambda job: not job["return_load_candidate"])
+
+
+@app.get("/api/bookings/{booking_id}/delivery-proof")
+def delivery_proof(booking_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    booking = get_booking(booking_id, db)
+    if not is_booking_participant(booking, user):
+        raise HTTPException(status_code=404, detail="Booking not found")
+    if booking.status != "completed":
+        raise HTTPException(status_code=409, detail="Delivery has not been verified")
+    return {"tracking_number": booking.tracking_number, "pickup": booking.pickup,
+            "destination": booking.destination, "goods_type": booking.goods_type,
+            "driver_id": booking.driver_id, "verified_at": utc_datetime(booking.ended_at).isoformat() if booking.ended_at else None,
+            "verification": "trip_otp", "official_document": False}
+
+
+@app.get("/api/bookings/{booking_id}/arrival-estimate")
+def arrival_estimate(booking_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    meter = trip_meter(booking_id, user, db)
+    booking = get_booking(booking_id, db)
+    remaining = max(0, booking.distance_km - meter["observed_km"])
+    elapsed = meter["elapsed_seconds"] or 0
+    speed = meter["observed_km"] / (elapsed / 3600) if elapsed >= 120 else 0
+    eta = round(remaining / speed * 60) if speed >= 5 and not meter["gps_gaps"] else None
+    return {"remaining_estimated_km": round(remaining, 2), "eta_minutes": eta,
+            "near_estimated_arrival": remaining <= 10 and not meter["gps_gaps"],
+            "route_verified": False}
