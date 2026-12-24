@@ -92,3 +92,38 @@ class V2ApiTests(unittest.TestCase):
                 self.assertEqual(response.status_code,200,response.text)
         self.assertTrue(self.client.get(base+"/demo-autopay",headers=owner).json()["review_required"])
         self.assertEqual(len(self.client.get(base+"/documents",headers=owner).json()),2)
+
+
+    def test_synthetic_passwordless_and_market_isolation(self):
+        real = self.register("customer","real")
+        job = self.client.post("/api/bookings",headers=real,json={"pickup":"Dabra","destination":"Gwalior","goods_type":"Boxes","weight_kg":500,"distance_km":120}).json()
+        with patch.dict(os.environ, {"ENABLE_LOCAL_LOGIN_OTP":"true"}):
+            identity = self.client.post("/api/auth/demo-account",json={"role":"driver"}).json()
+            for identifier in (identity["email"],identity["phone"]):
+                challenge = self.client.post("/api/auth/demo-otp/request",json={"identifier":identifier})
+                self.assertEqual(challenge.status_code,200,challenge.text)
+                data=challenge.json()
+                verified=self.client.post("/api/auth/demo-otp/verify",json={"challenge_id":data["challenge_id"],"code":data["demo_code"]})
+                self.assertEqual(verified.status_code,200,verified.text)
+                driver={"Authorization":"Bearer "+verified.json()["token"]}
+                self.assertEqual(self.client.get("/api/bookings",headers=driver).json(),[])
+                self.assertEqual(self.client.get("/api/bookings/"+str(job["id"]),headers=driver).status_code,404)
+                self.assertEqual(self.client.post("/api/bookings/"+str(job["id"])+"/accept",headers=driver).status_code,404)
+            self.assertEqual(self.client.post("/api/auth/demo-otp/request",json={"identifier":"real@example.com"}).status_code,401)
+
+    def test_payment_stage_unique_and_generated_pdf_survives_filesystem_loss(self):
+        from sqlalchemy.exc import IntegrityError
+        owner=self.register("customer","owner")
+        driver=self.register("driver","driver")
+        job=self.client.post("/api/bookings",headers=owner,json={"pickup":"Dabra","destination":"Gwalior","goods_type":"Boxes","weight_kg":500,"distance_km":120}).json()
+        base="/api/bookings/"+str(job["id"])
+        self.assertEqual(self.client.post(base+"/accept",headers=driver).status_code,200)
+        self.assertEqual(self.client.post(base+"/payment?kind=deposit",headers=owner).status_code,200)
+        self.assertEqual(self.client.post(base+"/payment?kind=deposit",headers=owner).status_code,409)
+        with patch.object(main,"DEMO_OTP",True):
+            code=self.client.post(base+"/otp",headers=owner,json={"kind":"start"}).json()["demo_code"]
+            self.assertEqual(self.client.post(base+"/verify-otp",headers=driver,json={"kind":"start","code":code}).status_code,200)
+        docs=self.client.get(base+"/documents",headers=owner).json()
+        self.assertEqual(len(docs),1)
+        with patch.object(main,"DOCUMENT_DIR",main.Path(self.tmp.name)/"missing"):
+            self.assertEqual(self.client.get(docs[0]["download_url"],headers=owner).content[:5],b"%PDF-")
