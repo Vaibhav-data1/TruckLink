@@ -15,7 +15,8 @@ from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
-from sqlalchemy import Boolean, Float, ForeignKey, Index, Integer, String, Text, create_engine, inspect, select, text, update
+from sqlalchemy import LargeBinary, Boolean, Float, ForeignKey, Index, Integer, String, Text, create_engine, inspect, select, text, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 
@@ -53,6 +54,7 @@ class User(Base):
     phone: Mapped[str] = mapped_column(String(20))
     role: Mapped[str] = mapped_column(String(12))
     password_hash: Mapped[str] = mapped_column(String(256))
+    sandbox_identity: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
 
 class Truck(Base):
@@ -131,6 +133,7 @@ class Document(Base):
     filename: Mapped[str] = mapped_column(String(255))
     storage_name: Mapped[str] = mapped_column(String(100), unique=True)
     size_bytes: Mapped[int] = mapped_column(Integer)
+    generated_content: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     created_at: Mapped[datetime] = mapped_column(default=lambda: datetime.now(timezone.utc))
 
 
@@ -181,6 +184,8 @@ class LoginChallenge(Base):
 def migrate_database(database_engine=engine):
     Base.metadata.create_all(database_engine)
     column_additions = {
+        "users": {"sandbox_identity": "BOOLEAN NOT NULL DEFAULT FALSE"},
+        "documents": {"generated_content": "BYTEA" if database_engine.dialect.name == "postgresql" else "BLOB"},
         "freight_requests": {
             "tracking_number": "VARCHAR(24)",
             "started_at": "TIMESTAMP",
@@ -205,6 +210,7 @@ def migrate_database(database_engine=engine):
             for name, definition in columns.items():
                 if name not in existing:
                     connection.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {name} {definition}"))
+        connection.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_payment_stage ON payments (booking_id, kind)"))
         connection.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_location_sample ON locations (booking_id, sample_id)"))
         rows = connection.execute(
             text("SELECT id FROM freight_requests WHERE tracking_number IS NULL OR tracking_number = ''")
@@ -446,6 +452,8 @@ def health():
 @app.post("/api/auth/register", status_code=201)
 def register(payload: RegisterInput, db: Session = Depends(get_db)):
     email = payload.email.lower()
+    if email.endswith("@trucklink.invalid") or payload.phone.strip().startswith("demo-"):
+        raise HTTPException(status_code=422, detail="Reserved sandbox identity")
     if db.scalar(select(User).where(User.email == email)):
         raise HTTPException(status_code=409, detail="An account with this email already exists")
     user = User(name=payload.name.strip(), email=email, phone=payload.phone.strip(), role=payload.role, password_hash=hash_password(payload.password))
@@ -479,7 +487,8 @@ def me(user: User = Depends(current_user), db: Session = Depends(get_db)):
 @app.patch("/api/auth/me")
 def update_profile(payload: ProfileInput, user: User = Depends(current_user), db: Session = Depends(get_db)):
     user.name = payload.name.strip()
-    user.phone = payload.phone.strip()
+    if not user.sandbox_identity:
+        user.phone = payload.phone.strip()
     db.commit()
     db.refresh(user)
     return user_view(user)
@@ -669,7 +678,11 @@ def simulate_payment(booking_id: int, kind: Literal["deposit", "prearrival", "se
         raise HTTPException(status_code=409, detail="No balance remains")
     payment = Payment(booking_id=booking.id, customer_id=user.id, driver_id=booking.driver_id, amount=amount, kind=kind)
     db.add(payment)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Payment stage already recorded")
     return {"amount": amount, "kind": kind, "status": "simulated", "message": "Demo payment recorded; no money was transferred"}
 
 
@@ -864,6 +877,8 @@ def download_document(document_id: str, user: User = Depends(current_user), db: 
     booking = get_booking(document.booking_id, db)
     if not is_booking_participant(booking, user):
         raise HTTPException(status_code=404, detail="Document not found")
+    if document.generated_content is not None:
+        return Response(document.generated_content, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{document.filename}"'})
     path = DOCUMENT_DIR / document.storage_name
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Document file is not available")
@@ -1123,10 +1138,8 @@ def store_trip_pdf(booking, user, db, stage):
         return
     content = make_trip_pdf(booking).body
     storage_name = f"{uuid.uuid4()}.pdf"
-    DOCUMENT_DIR.mkdir(parents=True, exist_ok=True)
-    (DOCUMENT_DIR / storage_name).write_bytes(content)
     db.add(Document(id=str(uuid.uuid4()), booking_id=booking.id, owner_id=user.id,
-                    filename=filename, storage_name=storage_name, size_bytes=len(content)))
+                    filename=filename, storage_name=storage_name, size_bytes=len(content), generated_content=content))
 
 
 def payment_rows(booking, db):
@@ -1135,9 +1148,14 @@ def payment_rows(booking, db):
 
 def record_demo_payment(booking, db, kind, paise):
     if paise:
-        db.add(Payment(booking_id=booking.id, customer_id=booking.customer_id,
-                       driver_id=booking.driver_id, amount=paise / 100, kind=kind))
-        db.flush()
+        try:
+            with db.begin_nested():
+                db.add(Payment(booking_id=booking.id, customer_id=booking.customer_id,
+                               driver_id=booking.driver_id, amount=paise / 100, kind=kind))
+                db.flush()
+        except IntegrityError:
+            if not db.scalar(select(Payment).where(Payment.booking_id == booking.id, Payment.kind == kind)):
+                raise
 
 
 def demo_fare(booking, km):
@@ -1228,7 +1246,7 @@ def demo_autopay_status(booking_id: int, user: User = Depends(current_user), db:
 
 class DemoLoginInput(BaseModel):
     identifier: str = Field(min_length=3, max_length=254)
-    password: str = Field(min_length=1, max_length=128)
+    password: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class DemoLoginVerify(BaseModel):
@@ -1246,7 +1264,7 @@ def request_demo_login(payload: DemoLoginInput, db: Session = Depends(get_db)):
     sandbox_login_enabled()
     identifier = payload.identifier.strip()
     users = list(db.scalars(select(User).where((User.email == identifier.lower()) | (User.phone == identifier)).limit(2)))
-    if len(users) != 1 or not verify_password(payload.password, users[0].password_hash):
+    if len(users) != 1 or not (users[0].sandbox_identity or (payload.password and verify_password(payload.password, users[0].password_hash))):
         raise HTTPException(status_code=401, detail="Invalid credentials")
     user = users[0]
     for row in db.scalars(select(LoginChallenge).where(LoginChallenge.user_id == user.id, LoginChallenge.used == False)):
@@ -1270,7 +1288,10 @@ def verify_demo_login(payload: DemoLoginVerify, db: Session = Depends(get_db)):
     if not hmac.compare_digest(row.digest, digest):
         db.commit()
         raise HTTPException(status_code=401, detail="Invalid code")
-    row.used = True
+    claimed = db.execute(update(LoginChallenge).where(LoginChallenge.id == row.id, LoginChallenge.used == False).values(used=True))
+    if claimed.rowcount != 1:
+        db.rollback()
+        raise HTTPException(status_code=401, detail="Invalid or expired challenge")
     db.commit()
     user = db.get(User, row.user_id)
     return {"token": create_token(user), "user": user_view(user)}
@@ -1280,7 +1301,7 @@ def require_admin(user: User = Depends(current_user)):
     allowed = {x.strip().lower() for x in os.getenv("TRUCKLINK_ADMIN_EMAILS", "").split(",") if x.strip()}
     # Never allow an unverified, self-registered email to become administrator.
     ids = {x.strip() for x in os.getenv("TRUCKLINK_ADMIN_USER_IDS", "").split(",") if x.strip()}
-    if str(user.id) not in ids or user.email.lower() not in allowed:
+    if user.sandbox_identity or str(user.id) not in ids or user.email.lower() not in allowed:
         raise HTTPException(status_code=403, detail="Administrator access required")
     return user
 
@@ -1336,3 +1357,39 @@ def review_demo_mileage(booking_id: int, payload: MileageReview, user: User = De
     return {"status":"demo_settled","mode":"sandbox_no_money"}
 
 
+
+
+class SandboxAccountInput(BaseModel):
+    role: Literal["customer", "driver"]
+
+
+@app.post("/api/auth/demo-account", status_code=201)
+def create_sandbox_account(payload: SandboxAccountInput, db: Session = Depends(get_db)):
+    sandbox_login_enabled()
+    # Synthetic identities are never attached to an existing account or real contact.
+    suffix = secrets.token_hex(8)
+    phone = "demo-" + suffix[:12]
+    user = User(name="Demo " + payload.role, email=f"{suffix}@trucklink.invalid",
+                phone=phone, role=payload.role, password_hash=hash_password(secrets.token_urlsafe(32)), sandbox_identity=True)
+    db.add(user)
+    db.flush()
+    if payload.role == "driver":
+        db.add(Truck(driver_id=user.id, vehicle_type="truck", registration="DEMO", capacity_kg=5000))
+    db.commit()
+    return {"email": user.email, "phone": user.phone, "mode": "synthetic_demo_identity"}
+
+
+@app.get("/api/auth/demo-config")
+def demo_config():
+    return {"enabled": os.getenv("ENABLE_LOCAL_LOGIN_OTP", "false").lower() == "true"}
+
+
+@app.middleware("http")
+async def secure_response(request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Frame-Options"] = "DENY"
+    return response
