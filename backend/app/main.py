@@ -116,6 +116,9 @@ class Payment(Base):
     created_at: Mapped[datetime] = mapped_column(default=lambda: datetime.now(timezone.utc))
 
 
+Index("uq_payment_stage", Payment.booking_id, Payment.kind, unique=True)
+
+
 class Location(Base):
     __tablename__ = "locations"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -129,6 +132,9 @@ class Location(Base):
     sample_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     captured_at: Mapped[datetime | None] = mapped_column(nullable=True)
     recorded_at: Mapped[datetime] = mapped_column(default=lambda: datetime.now(timezone.utc))
+
+
+Index("uq_location_sample", Location.booking_id, Location.sample_id, unique=True)
 
 
 class Document(Base):
@@ -573,6 +579,7 @@ def issue_otp(booking_id: int, payload: OtpInput, user: User = Depends(require_r
     booking = get_booking(booking_id, db)
     if booking.customer_id != user.id:
         raise HTTPException(status_code=404, detail="Booking not found")
+    lock_booking(booking, db)
     valid_status = booking.status in ({"accepted", "awaiting_loading"} if payload.kind == "start" else {"in_transit", "delivered"})
     if not valid_status:
         raise HTTPException(status_code=409, detail="This trip is not ready for verification")
@@ -602,6 +609,7 @@ def verify_otp(booking_id: int, payload: VerifyOtpInput, user: User = Depends(re
     booking = get_booking(booking_id, db)
     if booking.driver_id != user.id:
         raise HTTPException(status_code=404, detail="Booking not found")
+    lock_booking(booking, db)
     expected_status = "awaiting_loading" if payload.kind == "start" else "delivered"
     if booking.status != expected_status or booking.otp_kind != payload.kind or not booking.otp_hash or not booking.otp_expires_at:
         raise HTTPException(status_code=409, detail="No active verification code for this trip")
@@ -664,6 +672,7 @@ def simulate_payment(booking_id: int, kind: Literal["deposit", "prearrival", "se
     booking = get_booking(booking_id, db)
     if booking.customer_id != user.id:
         raise HTTPException(status_code=404, detail="Booking not found")
+    lock_booking(booking, db)
     rows = list(db.scalars(select(Payment).where(Payment.booking_id == booking.id)))
     auth = db.get(DemoAuthorization, booking.id)
     if auth and auth.enabled:
@@ -703,6 +712,9 @@ def add_location(booking_id: int, payload: LocationInput, user: User = Depends(r
         raise HTTPException(status_code=404, detail="Booking not found")
     if booking.status != "in_transit" or not booking.location_sharing_consent:
         raise HTTPException(status_code=409, detail="Location sharing is only available during your active trip")
+    lock_booking(booking, db)
+    if booking.status != "in_transit" or not booking.location_sharing_consent:
+        raise HTTPException(status_code=409, detail="Location sharing is no longer active")
     now = datetime.now(timezone.utc)
     captured = utc_datetime(payload.captured_at) if payload.captured_at else now
     if captured > now + timedelta(seconds=5) or captured < now - timedelta(hours=1) or (booking.started_at and captured < utc_datetime(booking.started_at)):
@@ -1252,8 +1264,7 @@ def demo_autopay(booking_id: int, payload: AutoPayInput, user: User = Depends(re
     if booking.customer_id != user.id:
         raise HTTPException(status_code=404, detail="Booking not found")
     # Serialize consent changes with other writers of this booking.
-    db.execute(update(FreightRequest).where(FreightRequest.id == booking.id).values(status=FreightRequest.status))
-    db.refresh(booking)
+    lock_booking(booking, db)
     if booking.status not in {"accepted", "awaiting_loading"}:
         raise HTTPException(status_code=409, detail="Set demo consent before starting")
     auth = db.get(DemoAuthorization, booking_id)
@@ -1382,6 +1393,7 @@ class MileageReview(BaseModel):
 @app.post("/api/admin/mileage/{booking_id}")
 def review_demo_mileage(booking_id: int, payload: MileageReview, user: User = Depends(require_admin), db: Session = Depends(get_db)):
     booking = get_booking(booking_id, db)
+    lock_booking(booking, db)
     if booking.status != "completed":
         raise HTTPException(status_code=409, detail="Completed trip required")
     if not settle_demo_ledger(booking, db, demo_fare(booking, payload.reviewed_km)["final_paise"]):
@@ -1462,3 +1474,10 @@ def allow_auth_attempt(ip):
             return False
         values.append(now)
         return True
+
+
+def lock_booking(booking, db):
+    # A no-op UPDATE takes the booking writer lock on PostgreSQL and SQLite.
+    # All payment stages and OTP transitions use the same booking lock order.
+    db.execute(update(FreightRequest).where(FreightRequest.id == booking.id).values(status=FreightRequest.status))
+    db.refresh(booking)
