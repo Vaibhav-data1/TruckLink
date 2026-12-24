@@ -333,7 +333,7 @@ def current_user(
         if data["exp"] < datetime.now(timezone.utc).timestamp():
             raise ValueError("Token expired")
         user = db.get(User, int(data["sub"]))
-        if not user or data.get("ver",0) != user.auth_version:
+        if not user or data.get("ver",0) != user.auth_version or (os.getenv("TRUCKLINK_ENV") == "staging" and not user.sandbox_identity):
             raise ValueError("Unknown or revoked session")
         return user
     except (ValueError, KeyError, TypeError, json.JSONDecodeError):
@@ -485,7 +485,8 @@ def utc_datetime(value: datetime) -> datetime:
 
 
 @app.get("/health")
-def health():
+def health(db: Session = Depends(get_db)):
+    db.execute(text("SELECT 1"))
     return {"status": "ok"}
 
 
@@ -885,6 +886,8 @@ async def upload_document(
     can_view_booking(booking, user)
     if not is_booking_participant(booking, user):
         raise HTTPException(status_code=404, detail="Booking not found")
+    if os.getenv("TRUCKLINK_ENV") == "staging":
+        raise HTTPException(status_code=403, detail="Use generated demo PDFs in public staging; do not upload personal documents")
     if not file.filename or not file.filename.lower().endswith(".pdf") or file.content_type not in {"application/pdf", "application/octet-stream"}:
         raise HTTPException(status_code=415, detail="Upload a PDF document")
     content = await file.read(MAX_DOCUMENT_BYTES + 1)
@@ -1464,7 +1467,7 @@ def create_sandbox_account(payload: SandboxAccountInput, db: Session = Depends(g
 
 @app.get("/api/auth/demo-config")
 def demo_config():
-    return {"enabled": os.getenv("ENABLE_LOCAL_LOGIN_OTP", "false").lower() == "true"}
+    return {"enabled": os.getenv("ENABLE_LOCAL_LOGIN_OTP", "false").lower() == "true", "staging": os.getenv("TRUCKLINK_ENV") == "staging"}
 
 
 @app.middleware("http")
@@ -1481,6 +1484,9 @@ async def secure_response(request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Permissions-Policy"] = "geolocation=(self), camera=(), microphone=()"
+    if os.getenv("TRUCKLINK_ENV") in {"staging","production"}:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
     return response
 
 
