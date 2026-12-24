@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import uuid
+from decimal import Decimal, ROUND_HALF_UP
 import time
 import threading
 from collections import deque
@@ -18,7 +19,7 @@ from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
-from sqlalchemy import LargeBinary, Boolean, Float, ForeignKey, Index, Integer, String, Text, create_engine, inspect, select, text, update
+from sqlalchemy import BigInteger, LargeBinary, Boolean, Float, ForeignKey, Index, Integer, String, Text, create_engine, inspect, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
@@ -61,6 +62,7 @@ class User(Base):
     role: Mapped[str] = mapped_column(String(12))
     password_hash: Mapped[str] = mapped_column(String(256))
     sandbox_identity: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    auth_version: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
 
 class Truck(Base):
@@ -110,7 +112,8 @@ class Payment(Base):
     booking_id: Mapped[int] = mapped_column(ForeignKey("freight_requests.id"), index=True)
     customer_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     driver_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
-    amount: Mapped[float] = mapped_column(Float)
+    amount: Mapped[float] = mapped_column(Float)  # legacy compatibility mirror
+    amount_paise: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     kind: Mapped[str] = mapped_column(String(24))
     status: Mapped[str] = mapped_column(String(20), default="simulated")
     created_at: Mapped[datetime] = mapped_column(default=lambda: datetime.now(timezone.utc))
@@ -205,7 +208,8 @@ class LoginChallenge(Base):
 def migrate_database(database_engine=engine):
     Base.metadata.create_all(database_engine)
     column_additions = {
-        "users": {"sandbox_identity": "BOOLEAN NOT NULL DEFAULT FALSE"},
+        "users": {"sandbox_identity": "BOOLEAN NOT NULL DEFAULT FALSE", "auth_version": "INTEGER NOT NULL DEFAULT 0"},
+        "payments": {"amount_paise": "BIGINT"},
         "documents": {"generated_content": "BYTEA" if database_engine.dialect.name == "postgresql" else "BLOB"},
         "freight_requests": {
             "tracking_number": "VARCHAR(24)",
@@ -231,6 +235,9 @@ def migrate_database(database_engine=engine):
             for name, definition in columns.items():
                 if name not in existing:
                     connection.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {name} {definition}"))
+        for row in connection.execute(text("SELECT id, amount FROM payments WHERE amount_paise IS NULL")).mappings():
+            paise = int((Decimal(str(row["amount"])) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            connection.execute(text("UPDATE payments SET amount_paise=:paise WHERE id=:id"), {"paise":paise, "id":row["id"]})
         connection.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_payment_stage ON payments (booking_id, kind)"))
         connection.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_location_sample ON locations (booking_id, sample_id)"))
         rows = connection.execute(
@@ -294,7 +301,7 @@ def b64(data: bytes) -> str:
 def create_token(user: User) -> str:
     now = datetime.now(timezone.utc)
     header = b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
-    payload = b64(json.dumps({"sub": str(user.id), "role": user.role, "exp": int((now + timedelta(hours=12)).timestamp())}).encode())
+    payload = b64(json.dumps({"sub": str(user.id), "role": user.role, "ver":user.auth_version, "exp": int((now + timedelta(hours=12)).timestamp())}).encode())
     unsigned = f"{header}.{payload}"
     signature = b64(hmac.new(TOKEN_SECRET.encode(), unsigned.encode(), hashlib.sha256).digest())
     return f"{unsigned}.{signature}"
@@ -316,8 +323,8 @@ def current_user(
         if data["exp"] < datetime.now(timezone.utc).timestamp():
             raise ValueError("Token expired")
         user = db.get(User, int(data["sub"]))
-        if not user:
-            raise ValueError("Unknown user")
+        if not user or data.get("ver",0) != user.auth_version:
+            raise ValueError("Unknown or revoked session")
         return user
     except (ValueError, KeyError, TypeError, json.JSONDecodeError):
         raise HTTPException(status_code=401, detail="Your session expired. Please sign in again")
@@ -397,7 +404,8 @@ def user_view(user: User) -> dict:
 def booking_view(booking: FreightRequest, db: Session) -> dict:
     driver = db.get(User, booking.driver_id) if booking.driver_id else None
     payment_rows = list(db.scalars(select(Payment).where(Payment.booking_id == booking.id)))
-    paid = round(sum(payment.amount for payment in payment_rows if payment.kind != "payout"), 2)
+    paid_paise = sum(payment_paise(payment) for payment in payment_rows if payment.kind != "payout")
+    paid = paid_paise / 100
     auth = db.get(DemoAuthorization, booking.id)
     final_fare = auth.final_paise / 100 if auth and auth.final_paise is not None else None
     return {
@@ -421,8 +429,9 @@ def booking_view(booking: FreightRequest, db: Session) -> dict:
         "tracking_number": booking.tracking_number,
         "location_sharing_consent": booking.location_sharing_consent,
         "paid": paid,
+        "paid_paise": paid_paise,
         "final_demo_fare": final_fare,
-        "balance": max((final_fare if final_fare is not None else booking.fare) - paid, 0),
+        "balance": max((auth.final_paise if final_fare is not None else rupees_to_paise(booking.fare)) - paid_paise, 0) / 100,
         "created_at": booking.created_at.isoformat(),
     }
 
@@ -472,6 +481,8 @@ def health():
 
 @app.post("/api/auth/register", status_code=201)
 def register(payload: RegisterInput, db: Session = Depends(get_db)):
+    if os.getenv("TRUCKLINK_ENV") == "staging":
+        raise HTTPException(status_code=403, detail="Public staging permits synthetic accounts only")
     email = payload.email.lower()
     if email.endswith("@trucklink.invalid") or payload.phone.strip().startswith("demo-"):
         raise HTTPException(status_code=422, detail="Reserved sandbox identity")
@@ -490,7 +501,7 @@ def register(payload: RegisterInput, db: Session = Depends(get_db)):
 @app.post("/api/auth/login")
 def login(payload: LoginInput, db: Session = Depends(get_db)):
     user = db.scalar(select(User).where(User.email == payload.email.lower()))
-    if not user or not verify_password(payload.password, user.password_hash):
+    if not user or (os.getenv("TRUCKLINK_ENV") == "staging" and not user.sandbox_identity) or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Email or password is incorrect")
     return {"token": create_token(user), "user": user_view(user)}
 
@@ -558,7 +569,7 @@ def booking_detail(booking_id: int, user: User = Depends(current_user), db: Sess
     can_view_booking(booking, user)
     result = booking_view(booking, db)
     result["payments"] = [
-        {"amount": item.amount, "kind": item.kind, "status": item.status, "created_at": item.created_at.isoformat()}
+        {"amount": payment_paise(item)/100, "amount_paise": payment_paise(item), "kind": item.kind, "status": item.status, "created_at": item.created_at.isoformat()}
         for item in db.scalars(select(Payment).where(Payment.booking_id == booking.id).order_by(Payment.created_at))
     ]
     return result
@@ -695,7 +706,7 @@ def simulate_payment(booking_id: int, kind: Literal["deposit", "prearrival", "se
     elif kind == "prearrival":
         if booking.status != "in_transit" or not any(row.kind == "deposit" for row in rows) or any(row.kind == "prearrival" for row in rows):
             raise HTTPException(status_code=409, detail="Advance required; pre-arrival payment available once during a trip")
-        amount = round(max(booking.fare - sum(row.amount for row in rows if row.kind != "payout"), 0), 2)
+        amount = max(rupees_to_paise(booking.fare) - sum(payment_paise(row) for row in rows if row.kind != "payout"), 0) / 100
     else:
         if booking.status != "completed":
             raise HTTPException(status_code=409, detail="Settlement is available after delivery verification")
@@ -704,7 +715,7 @@ def simulate_payment(booking_id: int, kind: Literal["deposit", "prearrival", "se
         amount = round(max(booking.fare - sum(row.amount for row in rows), 0), 2)
     if amount <= 0:
         raise HTTPException(status_code=409, detail="No balance remains")
-    payment = Payment(booking_id=booking.id, customer_id=user.id, driver_id=booking.driver_id, amount=amount, kind=kind)
+    payment = Payment(booking_id=booking.id, customer_id=user.id, driver_id=booking.driver_id, amount=amount, amount_paise=rupees_to_paise(amount), kind=kind)
     db.add(payment)
     try:
         db.commit()
@@ -872,8 +883,6 @@ async def upload_document(
     if not content.startswith(b"%PDF-"):
         raise HTTPException(status_code=415, detail="The uploaded file is not a valid PDF")
     storage_name = f"{uuid.uuid4()}.pdf"
-    DOCUMENT_DIR.mkdir(parents=True, exist_ok=True)
-    (DOCUMENT_DIR / storage_name).write_bytes(content)
     document = Document(
         id=str(uuid.uuid4()),
         booking_id=booking.id,
@@ -881,6 +890,7 @@ async def upload_document(
         filename=Path(file.filename).name[:255],
         storage_name=storage_name,
         size_bytes=len(content),
+        generated_content=content,
     )
     db.add(document)
     db.commit()
@@ -909,7 +919,8 @@ def download_document(document_id: str, user: User = Depends(current_user), db: 
     if not is_booking_participant(booking, user):
         raise HTTPException(status_code=404, detail="Document not found")
     if document.generated_content is not None:
-        return Response(document.generated_content, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{document.filename}"'})
+        from urllib.parse import quote
+        return Response(document.generated_content, media_type="application/pdf", headers={"Content-Disposition": "attachment; filename*=UTF-8\'\'"+quote(document.filename, safe="")})
     path = DOCUMENT_DIR / document.storage_name
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Document file is not available")
@@ -996,8 +1007,8 @@ def list_disputes(booking_id: int, user: User = Depends(current_user), db: Sessi
 @app.get("/api/driver/earnings")
 def driver_earnings(user: User = Depends(require_role("driver")), db: Session = Depends(get_db)):
     trips = list(db.scalars(select(FreightRequest).where(FreightRequest.driver_id == user.id, FreightRequest.status == "completed")))
-    payouts = list(db.scalars(select(Payment.amount).where(Payment.driver_id == user.id, Payment.kind == "payout")))
-    return {"completed_trips": len(trips), "estimated_gross_rupees": round(sum(t.fare for t in trips), 2), "sandbox_payout_rupees": round(sum(payouts), 2), "verified_payout_rupees": 0, "mode": "demo_estimates_only"}
+    payouts = list(db.scalars(select(Payment).where(Payment.driver_id == user.id, Payment.kind == "payout")))
+    return {"completed_trips": len(trips), "estimated_gross_rupees": round(sum(t.fare for t in trips), 2), "sandbox_payout_rupees": sum(payment_paise(p) for p in payouts)/100, "verified_payout_rupees": 0, "mode": "demo_estimates_only"}
 
 
 @app.get("/api/driver/matching")
@@ -1195,7 +1206,7 @@ def record_demo_payment(booking, db, kind, paise):
         try:
             with db.begin_nested():
                 db.add(Payment(booking_id=booking.id, customer_id=booking.customer_id,
-                               driver_id=booking.driver_id, amount=paise / 100, kind=kind))
+                               driver_id=booking.driver_id, amount=paise / 100, amount_paise=paise, kind=kind))
                 db.flush()
         except IntegrityError:
             if not db.scalar(select(Payment).where(Payment.booking_id == booking.id, Payment.kind == kind)):
@@ -1222,7 +1233,7 @@ def maybe_demo_prearrival(booking, user, db):
     meter = trip_meter(booking.id, user, db)
     if meter["gps_gaps"] or meter["observed_km"] <= 0 or booking.distance_km - meter["observed_km"] > 10:
         return
-    paid = round(sum(p.amount for p in rows if p.kind != "payout") * 100)
+    paid = sum(payment_paise(p) for p in rows if p.kind != "payout")
     record_demo_payment(booking, db, "prearrival", max(0, demo_fare(booking, booking.distance_km)["estimate_paise"] - paid))
 
 
@@ -1263,7 +1274,7 @@ def settle_demo_ledger(booking, db, final):
         DemoAuthorization.enabled == True, DemoAuthorization.final_paise.is_(None)).values(final_paise=final, payout_paise=final))
     if result.rowcount != 1:
         return False
-    paid = round(sum(p.amount for p in payment_rows(booking, db) if p.kind != "payout") * 100)
+    paid = sum(payment_paise(p) for p in payment_rows(booking, db) if p.kind != "payout")
     record_demo_payment(booking, db, "adjustment", final - paid)
     record_demo_payment(booking, db, "payout", final)
     return True
@@ -1325,7 +1336,7 @@ def request_demo_login(payload: DemoLoginInput, db: Session = Depends(get_db)):
     sandbox_login_enabled()
     identifier = payload.identifier.strip()
     users = list(db.scalars(select(User).where((User.email == identifier.lower()) | (User.phone == identifier)).limit(2)))
-    if len(users) != 1 or not (users[0].sandbox_identity or (payload.password and verify_password(payload.password, users[0].password_hash))):
+    if len(users) != 1 or (os.getenv("TRUCKLINK_ENV") == "staging" and not users[0].sandbox_identity) or not (users[0].sandbox_identity or (payload.password and verify_password(payload.password, users[0].password_hash))):
         raise HTTPException(status_code=401, detail="Invalid credentials")
     user = users[0]
     for row in db.scalars(select(LoginChallenge).where(LoginChallenge.user_id == user.id, LoginChallenge.used == False)):
@@ -1564,3 +1575,18 @@ def confirm_odometer(booking_id: int, payload: OdometerConfirm, user: User = Dep
         raise HTTPException(status_code=409,detail="Driver must submit reading first")
     db.commit()
     return mileage_view(row)
+
+
+def rupees_to_paise(value):
+    return int((Decimal(str(value))*100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def payment_paise(payment):
+    return payment.amount_paise if payment.amount_paise is not None else rupees_to_paise(payment.amount)
+
+
+@app.post("/api/auth/logout")
+def revoke_session(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    db.execute(update(User).where(User.id == user.id).values(auth_version=User.auth_version+1))
+    db.commit()
+    return {"status":"signed_out_all_sessions"}
