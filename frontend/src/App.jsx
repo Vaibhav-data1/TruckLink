@@ -9,6 +9,7 @@ const API = import.meta.env.VITE_API_URL
   || (import.meta.env.PROD ? 'https://trucklink-96g9.onrender.com' : 'http://localhost:8000')
 const DEMO_TRACKING_ENABLED = !import.meta.env.PROD && import.meta.env.VITE_DEMO_TRACKING === 'true'
 const HINDI = {
+  "Odometer evidence":"ओडोमीटर साक्ष्य","Start reading":"शुरुआती रीडिंग","End reading":"अंतिम रीडिंग","Confirmed":"पुष्टि हुई","Unconfirmed":"पुष्टि बाकी","Attested distance":"पुष्टि की गई दूरी","Vehicle odometer reading (km)":"वाहन ओडोमीटर रीडिंग (किमी)","Record odometer":"ओडोमीटर दर्ज करें","Confirm observed reading":"देखी गई रीडिंग की पुष्टि करें","Confirm only a reading you have checked. Participant confirmation is not certified mileage.":"केवल जाँची गई रीडिंग की पुष्टि करें। यह प्रमाणित दूरी नहीं है।",
   "Unsent fixes are stored on this device for up to one hour and retry after reopening an active trip. Stop sharing or sign out to clear the queue.": "न भेजे गए GPS स्थान इस डिवाइस पर एक घंटे तक सहेजे जाते हैं और सक्रिय यात्रा फिर खोलने पर भेजे जाते हैं। कतार हटाने के लिए साझा करना बंद करें या लॉग आउट करें।",
   "Waiting for the driver’s first GPS update.": "ड्राइवर के पहले GPS अपडेट की प्रतीक्षा है।",
   "Install app": "ऐप इंस्टॉल करें",
@@ -947,11 +948,12 @@ function TripExtras({booking,token,role}) {
   const [eta,setEta] = useState(null)
   const [disputes,setDisputes] = useState([])
   const [autopay,setAutopay] = useState(null)
+  const [odometer,setOdometer] = useState(null)
   const [services,setServices] = useState([])
   const arrivalNotified = useRef(false)
   const base = `/api/bookings/${booking.id}`
   const loadDisputes = () => api(base+'/disputes',{token}).then(setDisputes).catch(e=>setResult(e.message))
-  const loadExtras=()=>{api(base+'/demo-autopay',{token}).then(setAutopay).catch(()=>{});api('/api/demo/services',{token}).then(rows=>setServices(rows.filter(x=>x.booking_id===booking.id))).catch(()=>{})}
+  const loadExtras=()=>{api(base+'/odometer',{token}).then(setOdometer).catch(()=>{});api(base+'/demo-autopay',{token}).then(setAutopay).catch(()=>{});api('/api/demo/services',{token}).then(rows=>setServices(rows.filter(x=>x.booking_id===booking.id))).catch(()=>{})}
   useEffect(()=>{void loadDisputes(); loadExtras(); api(base+'/driver-rating',{token}).then(setRating).catch(()=>{})},[base,token,booking.status])
   useEffect(()=>{
     if(eta?.near_estimated_arrival && !arrivalNotified.current && booking.status==='in_transit'){
@@ -978,7 +980,14 @@ function TripExtras({booking,token,role}) {
       const url=URL.createObjectURL(await res.blob());const link=document.createElement('a');link.href=url;link.download='trucklink-trip.pdf';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000)
     }catch(e){setResult(e.message)}
   }
+  const mileageStage=['accepted','awaiting_loading'].includes(booking.status)?'start':['in_transit','delivered'].includes(booking.status)?'end':null
   return <section className="panel"><h2><T>Trip services</T></h2>
+    {odometer && booking.driver_id && <div><h3><T>Odometer evidence</T></h3><p><T>Start reading</T>: {odometer.start_km??'—'} km · {odometer.start_confirmed?<T>Confirmed</T>:<T>Unconfirmed</T>} | <T>End reading</T>: {odometer.end_km??'—'} km · {odometer.end_confirmed?<T>Confirmed</T>:<T>Unconfirmed</T>}</p>
+      <p><T>Attested distance</T>: {odometer.distance_km??'—'} km</p>
+      {mileageStage && !odometer[mileageStage+'_confirmed'] && role==='driver' && <form onSubmit={e=>{e.preventDefault();void post(base+'/odometer',{stage:mileageStage,reading_km:Number(new FormData(e.currentTarget).get('reading'))})}}><label><T>Vehicle odometer reading (km)</T><input name="reading" type="number" min="0" max="10000000" step="0.001" required/></label><button className="button button-outline"><T>Record odometer</T></button></form>}
+      {mileageStage && role==='customer' && odometer[mileageStage+'_km']!=null && !odometer[mileageStage+'_confirmed'] && <button className="button button-outline" onClick={()=>post(base+'/odometer/confirm',{stage:mileageStage})}><T>Confirm observed reading</T></button>}
+      <small><T>Confirm only a reading you have checked. Participant confirmation is not certified mileage.</T></small>
+    </div>}
     {role==='customer' && ['accepted','awaiting_loading'].includes(booking.status) && <label><input type="checkbox" checked={!!autopay?.enabled} onChange={e=>post(base+'/demo-autopay',{enabled:e.target.checked})}/> Authorize automatic demo payments (no money moves)</label>}
     {autopay?.enabled && <p>Automatic sandbox payments enabled. {autopay.review_required?'Distance review required; no automatic final payout.':autopay.payout_paise!=null?`Demo payout ₹${autopay.payout_paise/100}`:''}</p>}
     {role==='customer' && booking.status==='open' && <form onSubmit={e=>{e.preventDefault();void post('/api/demo/services',{kind:'stops',booking_id:booking.id,stops:String(new FormData(e.currentTarget).get('stops')).split('\n').map(x=>x.trim()).filter(Boolean)})}}><label><T>Intermediate stops (one per line)</T><textarea name="stops" required maxLength="2000"/></label><button className="button button-outline"><T>Save stops</T></button></form>}
@@ -1033,7 +1042,7 @@ function AdminReview({token}) {
     try{await api(`/api/admin/review/${kind}/${id}`,{token,method:'PATCH',body:JSON.stringify(body)});setResult('Review recorded');void load()}catch(err){setResult(err.message)}
   }
   return <section className="panel"><h2><T>Administrative sandbox reviews</T></h2>
-    {(data.mileage || []).map(d=><form key={d.id} onSubmit={async e=>{e.preventDefault();const values=new FormData(e.currentTarget);try{await api(`/api/admin/mileage/${d.id}`,{token,method:'POST',body:JSON.stringify({reviewed_km:Number(values.get('km')),note:values.get('note')})});setResult('Sandbox mileage settlement recorded');void load()}catch(err){setResult(err.message)}}}><p>Mileage review: {d.tracking_number} · Estimated {d.estimated_km} km</p><label><T>Independently reviewed distance (km)</T><input name="km" type="number" min="0.001" max="10000" step="any" required/></label><label><T>Evidence and review reason</T><textarea name="note" minLength="10" maxLength="1000" required/></label><button className="button button-outline"><T>Finalize simulated ledger</T></button></form>)}
+    {(data.mileage || []).map(d=><form key={d.id} onSubmit={async e=>{e.preventDefault();const values=new FormData(e.currentTarget);try{await api(`/api/admin/mileage/${d.id}`,{token,method:'POST',body:JSON.stringify({reviewed_km:Number(values.get('km')),note:values.get('note')})});setResult('Sandbox mileage settlement recorded');void load()}catch(err){setResult(err.message)}}}><p>Mileage review: {d.tracking_number} · Estimated {d.estimated_km} km · Attested {d.odometer?.distance_km??'—'} km</p><label><T>Independently reviewed distance (km)</T><input name="km" type="number" min="0.001" max="10000" step="any" required/></label><label><T>Evidence and review reason</T><textarea name="note" minLength="10" maxLength="1000" required/></label><button className="button button-outline"><T>Finalize simulated ledger</T></button></form>)}
     {data.disputes.map(d=><div key={d.id}><p>Dispute #{d.id}: {d.reason} — {d.status}</p>{d.status==='open'&&<form onSubmit={e=>decide(e,'dispute',d.id)}><input name="status" type="hidden" value="resolved"/><label><T>Resolution note</T><input name="note" required minLength="3"/></label><button><T>Resolve</T></button></form>}</div>)}
     {data.services.map(d=><div key={d.id}><p>{d.kind} #{d.id}: {d.status}</p>{['demo_review_requested','demo_claim_submitted'].includes(d.status)&&<form onSubmit={e=>decide(e,'service',d.id)}><select name="status"><option value="approved"><T>approved</T></option><option value="rejected"><T>rejected</T></option></select><label><T>Review note</T><input name="note" required minLength="3"/></label><button><T>Record decision</T></button></form>}</div>)}
     <p role="status">{result}</p>
