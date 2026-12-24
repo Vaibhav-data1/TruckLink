@@ -138,6 +138,10 @@ function App() {
   const selectedTrackingNumber = selected?.tracking_number
   const selectedConsent = selected?.location_sharing_consent
   const userRole = session?.user.role
+  useEffect(() => {
+    if (!session || !selectedBookingId || (selectedStatus === 'in_transit' && selectedConsent)) return
+    localStorage.removeItem(`trucklink-gps:${session.user.id}:${selectedBookingId}`)
+  }, [session, selectedBookingId, selectedStatus, selectedConsent])
 
   const say = (text) => { setNotice(text); setError('') }
   const problem = (text) => { setError(text); setNotice('') }
@@ -227,8 +231,10 @@ function App() {
       !selectedConsent
     ) return undefined
     try {
-      return startLiveTracking({
+      const stop = startLiveTracking({
         queueOffline: true,
+        queueStorage: localStorage,
+        queueKey: `trucklink-gps:${session.user.id}:${selectedBookingId}`,
         send: (point, signal) => api(`/api/bookings/${selectedBookingId}/location`, {
           token, method: 'POST', body: JSON.stringify(point), signal,
         }),
@@ -253,6 +259,7 @@ function App() {
         },
         onError: (issue) => problem(issue.message),
       })
+      return () => stop(true)
     } catch (issue) {
       problem(issue.message)
       return undefined
@@ -407,7 +414,7 @@ function App() {
     }
   }
 
-  async function saveOffline(doc) {
+  async function saveOffline(doc, quiet = false) {
     try {
       const response = await fetch(`${API}/api/documents/${doc.id}`, { headers: { Authorization: `Bearer ${token}` } })
       if (!response.ok) throw new Error('Could not download the document.')
@@ -415,11 +422,24 @@ function App() {
       const blob = await response.blob()
       const tx = db.transaction('documents', 'readwrite')
       tx.objectStore('documents').put({ id: doc.id, filename: doc.filename, blob, ownerId: session?.user.id })
-      tx.oncomplete = () => say(`${doc.filename} saved on this device for offline access.`)
+      await new Promise((resolve,reject)=>{tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error)})
+      db.close()
+      if(!quiet) say(`${doc.filename} saved on this device for offline access.`)
     } catch (issue) { problem(issue.message) }
   }
 
-  async function showOfflineDocs() {
+  const syncedDocuments = useRef(new Set())
+  useEffect(()=>{
+    if(!token || !online || !selectedBookingId || !session) return
+    if(localStorage.getItem('trucklink-auto-pdf:'+session.user.id)!=='true')return
+    for(const doc of (documentState.documents||[])){
+      const key=session.user.id+':'+doc.id
+      if(!doc.filename.startsWith('trucklink-')||syncedDocuments.current.has(key))continue
+      syncedDocuments.current.add(key)
+      void saveOffline(doc,true)
+    }
+  },[token,online,selectedBookingId,documentState,session])
+    async function showOfflineDocs() {
     try {
       const db = await openDocsDb()
       const rows = await new Promise((resolve) => {
@@ -454,6 +474,7 @@ function App() {
   }
 
   function signOut() {
+    for (const key of Object.keys(localStorage)) if(key.startsWith(`trucklink-gps:${session?.user.id}:`)) localStorage.removeItem(key)
     if (selected?.status === 'in_transit' && selected.location_sharing_consent && token) {
       void api(`/api/bookings/${selected.id}/location/consent`, {
         token, method: 'POST', body: JSON.stringify({ consent: false }), keepalive: true,
@@ -514,6 +535,7 @@ function App() {
         {page === 'booking' && current && !['cancelled'].includes(current.status) && (current.customer_id === session.user.id || current.driver_id === session.user.id) && <TripExtras key={current.id} booking={current} token={token} role={userRole} />}
         {page === 'demo' && DEMO_TRACKING_ENABLED && <DemoTracking onBack={() => setPage('dashboard')} />}
         {page === 'profile' && profile && <Profile profile={profile} onSave={saveProfile} />}
+        {page === 'profile' && <label><input type="checkbox" defaultChecked={localStorage.getItem('trucklink-auto-pdf:'+session.user.id)==='true'} onChange={e=>localStorage.setItem('trucklink-auto-pdf:'+session.user.id,String(e.target.checked))}/> Automatically save generated PDFs on this device</label>}
         {page === 'profile' && <AdminReview token={token} />}
         {page === 'help' && <Help />}
       </main>
@@ -756,18 +778,25 @@ function TripExtras({booking,token,role}) {
 }
 
 function DemoOtpLogin({onLogin}) {
+  const [enabled,setEnabled]=useState(false)
+  const [identity,setIdentity]=useState(null)
+  const [identifier,setIdentifier]=useState('')
+  useEffect(()=>{api('/api/auth/demo-config').then(x=>setEnabled(x.enabled)).catch(()=>{})},[])
   const [challenge,setChallenge]=useState(null)
   const [result,setResult]=useState('')
   async function submit(e){
     e.preventDefault()
     const values=Object.fromEntries(new FormData(e.currentTarget))
     try{
-      if(!challenge){setChallenge(await api('/api/auth/demo-otp/request',{method:'POST',body:JSON.stringify(values)}));setResult('Local demo code returned. No SMS or email was sent.')}
+      if(!challenge){setChallenge(await api('/api/auth/demo-otp/request',{method:'POST',body:JSON.stringify({...values,password:values.password||null})}));setResult('Local demo code returned. No SMS or email was sent.')}
       else{onLogin(await api('/api/auth/demo-otp/verify',{method:'POST',body:JSON.stringify({challenge_id:challenge.challenge_id,code:values.code})}))}
     }catch(err){setResult(err.message)}
   }
-  return <section className="panel"><h2>Local OTP sign-in demo</h2><p>Requires existing password and explicit server enablement.</p><form onSubmit={submit}>
-    {!challenge?<><label>Phone or email<input name="identifier" required/></label><label>Password<input name="password" type="password" required/></label></>:<><p>Demo code: {challenge.demo_code}</p><label>Code<input name="code" pattern="[0-9]{6}" required/></label></>}
+  async function provision(role){try{const x=await api('/api/auth/demo-account',{method:'POST',body:JSON.stringify({role})});setIdentity(x);setIdentifier(x.email);setChallenge(null);setResult('Synthetic identity created; no real email or phone is used.')}catch(err){setResult(err.message)}}
+  if(!enabled)return null
+  return <section className="panel"><h2>Local OTP sign-in demo</h2><p>Use a new synthetic account without a password. Existing accounts still require their password.</p><button onClick={()=>provision('customer')}>New demo customer</button> <button onClick={()=>provision('driver')}>New demo driver</button>
+  {identity&&<p><button onClick={()=>setIdentifier(identity.email)}>Use demo email</button> <button onClick={()=>setIdentifier(identity.phone)}>Use demo phone</button></p>}<form onSubmit={submit}>
+    {!challenge?<><label>Phone or email<input name="identifier" value={identifier} onChange={e=>setIdentifier(e.target.value)} required/></label><label>Password (existing accounts only)<input name="password" type="password"/></label></>:<><p>Demo code: {challenge.demo_code}</p><label>Code<input name="code" pattern="[0-9]{6}" required/></label></>}
     <button className="button button-outline">{challenge?'Verify demo code':'Request demo code'}</button>
   </form><p role="status">{result}</p></section>
 }
