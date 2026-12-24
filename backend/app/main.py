@@ -6,6 +6,9 @@ import json
 import os
 import secrets
 import uuid
+import time
+import threading
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
@@ -30,6 +33,9 @@ else:
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 TOKEN_SECRET = os.getenv("JWT_SECRET", "local-development-secret-change-me")
 DEMO_OTP = os.getenv("DEMO_OTP", "true").lower() == "true"
+if os.getenv("TRUCKLINK_ENV") == "production":
+    if len(TOKEN_SECRET) < 32 or TOKEN_SECRET == "local-development-secret-change-me" or DEMO_OTP or os.getenv("ENABLE_LOCAL_LOGIN_OTP", "false").lower() == "true" or os.getenv("CORS_ORIGINS", "*") == "*":
+        raise RuntimeError("Production requires explicit secure secret, restricted origins and disabled demo OTP")
 DOCUMENT_DIR = Path(os.getenv("DOCUMENT_DIR", "./uploads")).resolve()
 RATE_PER_KM = float(os.getenv("RATE_PER_KM", "20"))
 MINIMUM_FARE = float(os.getenv("MINIMUM_FARE", "500"))
@@ -1402,8 +1408,14 @@ def demo_config():
 
 @app.middleware("http")
 async def secure_response(request, call_next):
+    path = request.url.path
+    if request.method == "POST" and (path.startswith("/api/auth/") or path.endswith("/otp") or path.endswith("/verify-otp")):
+        # Process-local abuse mitigation; configure upstream distributed rate limiting in production.
+        ip = request.client.host if request.client else "unknown"
+        if not allow_auth_attempt(ip):
+            return Response('{"detail":"Too many requests; try again later"}', status_code=429, media_type="application/json", headers={"Cache-Control":"no-store"})
     response = await call_next(request)
-    if request.url.path.startswith("/api/"):
+    if path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -1415,3 +1427,25 @@ def ensure_market_boundary(booking, user, db):
     owner = db.get(User, booking.customer_id)
     if owner is None or owner.sandbox_identity != user.sandbox_identity:
         raise HTTPException(status_code=404, detail="Booking not found")
+
+
+_auth_attempts = {}
+_auth_lock = threading.Lock()
+
+
+def allow_auth_attempt(ip):
+    now = time.monotonic()
+    with _auth_lock:
+        if len(_auth_attempts) >= 10000:
+            expired = [key for key, values in _auth_attempts.items() if not values or now-values[-1] > 60]
+            for key in expired:
+                del _auth_attempts[key]
+            if len(_auth_attempts) >= 10000 and ip not in _auth_attempts:
+                return False
+        values = _auth_attempts.setdefault(ip, deque())
+        while values and now-values[0] > 60:
+            values.popleft()
+        if len(values) >= 60:
+            return False
+        values.append(now)
+        return True
