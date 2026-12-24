@@ -143,3 +143,23 @@ class V2ApiTests(unittest.TestCase):
         self.assertEqual(results.count(200),1,results)
         self.assertEqual(results.count(409),3,results)
         self.assertEqual(self.client.get(base,headers=owner).json()["paid"],2700)
+
+
+    def test_odometer_requires_two_party_confirmation(self):
+        owner=self.register("customer","owner")
+        driver=self.register("driver","driver")
+        job=self.client.post("/api/bookings",headers=owner,json={"pickup":"Dabra","destination":"Gwalior","goods_type":"Boxes","weight_kg":500,"distance_km":120}).json()
+        base="/api/bookings/"+str(job["id"])
+        self.assertEqual(self.client.post(base+"/accept",headers=driver).status_code,200)
+        self.assertEqual(self.client.post(base+"/odometer",headers=driver,json={"stage":"start","reading_km":5000}).status_code,200)
+        self.assertEqual(self.client.post(base+"/odometer/confirm",headers=owner,json={"stage":"start"}).status_code,200)
+        self.assertEqual(self.client.post(base+"/odometer",headers=driver,json={"stage":"start","reading_km":5100}).status_code,409)
+        with patch.object(main,"DEMO_OTP",True):
+            code=self.client.post(base+"/otp",headers=owner,json={"kind":"start"}).json()["demo_code"]
+            self.assertEqual(self.client.post(base+"/verify-otp",headers=driver,json={"kind":"start","code":code}).status_code,200)
+        self.assertEqual(self.client.post(base+"/odometer",headers=driver,json={"stage":"end","reading_km":4999}).status_code,409)
+        self.assertEqual(self.client.post(base+"/odometer",headers=driver,json={"stage":"end","reading_km":5123}).status_code,200)
+        self.assertEqual(self.client.post(base+"/odometer/confirm",headers=owner,json={"stage":"end"}).status_code,200)
+        result=self.client.get(base+"/odometer",headers=driver).json()
+        self.assertEqual(result["distance_km"],123)
+        self.assertTrue(result["end_confirmed"])
