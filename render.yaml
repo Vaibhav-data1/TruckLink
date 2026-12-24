@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: trucklink-v2-staging
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: feature/trucklink-v2
+    autoDeploy: false
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: trucklink-v2-staging-db
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: TRUCKLINK_ENV
+        value: staging
+      - key: ENABLE_LOCAL_LOGIN_OTP
+        value: "true"
+      - key: DEMO_OTP
+        value: "true"
+      - key: CORS_ORIGINS
+        value: "https://trucklink-v2-staging.onrender.com"
+databases:
+  - name: trucklink-v2-staging-db
+    plan: free
+    region: singapore
+    postgresMajorVersion: "18"
+    ipAllowList: []

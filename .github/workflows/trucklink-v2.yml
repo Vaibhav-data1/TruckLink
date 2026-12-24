@@ -1,0 +1,123 @@
+name: TruckLink V2 checks
+on:
+  pull_request:
+  push:
+    branches: [feature/trucklink-v2]
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt httpx pytest
+      - run: python -m compileall -q app
+      - run: python -m pytest -q
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  staging:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: pip install -r backend/requirements.txt
+      - name: Start isolated staging API
+        working-directory: backend
+        run: |
+          DATABASE_URL=sqlite:///./staging-test.db JWT_SECRET=ci-only-staging-secret-not-for-production DEMO_OTP=true python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 > /tmp/trucklink-api.log 2>&1 &
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8000/health && exit 0; sleep 1; done
+          cat /tmp/trucklink-api.log
+          exit 1
+      - name: Build and serve staging UI
+        working-directory: frontend
+        run: |
+          npm ci
+          VITE_API_URL=http://127.0.0.1:8000 npm run build
+          npm run preview -- --host 127.0.0.1 --port 4173 > /tmp/trucklink-ui.log 2>&1 &
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:4173/ > /dev/null && exit 0; sleep 1; done
+          exit 1
+      - name: Browser smoke and lifecycle
+        working-directory: frontend
+        run: |
+          npm install --no-save --package-lock=false playwright
+          npx playwright install --with-deps chromium
+          node scripts/staging-e2e.mjs
+      - run: python backend/scripts/staging_load.py
+      - name: Staging diagnostics
+        if: failure()
+        run: cat /tmp/trucklink-api.log /tmp/trucklink-ui.log || true
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: pip install pip-audit bandit
+      - run: pip-audit -r backend/requirements.txt
+      - run: bandit -r backend/app -ll
+      - run: npm ci && npm audit --audit-level=high
+        working-directory: frontend
+
+  render-parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build exact Render image
+        run: docker build -t trucklink-staging .
+      - name: Start disposable PostgreSQL and Render image
+        run: |
+          docker network create trucklink-test
+          docker run -d --name trucklink-db --network trucklink-test -e POSTGRES_PASSWORD=ci-local-only -e POSTGRES_DB=trucklink postgres:18
+          for i in $(seq 1 60); do docker exec trucklink-db pg_isready -U postgres -d trucklink && break; sleep 1; done
+          docker run -d --name trucklink-api --network trucklink-test -p 127.0.0.1:8000:10000 -e DATABASE_URL=postgresql://postgres:ci-local-only@trucklink-db/trucklink -e JWT_SECRET=ci-local-only-not-a-production-secret-123 -e TRUCKLINK_ENV=staging -e ENABLE_LOCAL_LOGIN_OTP=true -e DEMO_OTP=true -e CORS_ORIGINS=http://127.0.0.1:8000 trucklink-staging
+          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:8000/health && exit 0; sleep 1; done
+          docker logs trucklink-api
+          exit 1
+      - name: Same-origin staging smoke
+        run: STAGING_URL=http://127.0.0.1:8000 python backend/scripts/render_smoke.py
+      - name: Backup and restore into fresh database
+        run: |
+          docker exec trucklink-db pg_dump -U postgres -Fc trucklink > /tmp/trucklink-backup.dump
+          docker exec trucklink-db createdb -U postgres trucklink_restore
+          docker exec -i trucklink-db pg_restore -U postgres --exit-on-error -d trucklink_restore < /tmp/trucklink-backup.dump
+          docker exec trucklink-db psql -U postgres -d trucklink_restore -Atc "SELECT count(*) FROM documents WHERE generated_content IS NOT NULL" | grep -x 2
+          docker exec trucklink-db psql -U postgres -d trucklink_restore -Atc "SELECT count(*) FROM payments WHERE amount_paise IS NOT NULL" | grep -x 1
+          docker stop trucklink-api
+          docker run -d --name trucklink-restore-api --network trucklink-test -p 127.0.0.1:8000:10000 -e DATABASE_URL=postgresql://postgres:ci-local-only@trucklink-db/trucklink_restore -e JWT_SECRET=ci-local-only-not-a-production-secret-123 -e TRUCKLINK_ENV=staging -e ENABLE_LOCAL_LOGIN_OTP=true -e DEMO_OTP=true -e CORS_ORIGINS=http://127.0.0.1:8000 trucklink-staging
+          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:8000/health && exit 0; sleep 1; done
+          exit 1
+      - name: Verify restored app accepts new trips
+        run: STAGING_URL=http://127.0.0.1:8000 python backend/scripts/render_smoke.py
+      - name: Diagnostics
+        if: failure()
+        run: docker logs trucklink-api; docker logs trucklink-restore-api || true; docker logs trucklink-db
