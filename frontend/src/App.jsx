@@ -9,6 +9,7 @@ const API = import.meta.env.VITE_API_URL
   || (import.meta.env.PROD ? 'https://trucklink-96g9.onrender.com' : 'http://localhost:8000')
 const DEMO_TRACKING_ENABLED = !import.meta.env.PROD && import.meta.env.VITE_DEMO_TRACKING === 'true'
 const HINDI = {
+  "Unsent fixes are stored on this device for up to one hour and retry after reopening an active trip. Stop sharing or sign out to clear the queue.": "न भेजे गए GPS स्थान इस डिवाइस पर एक घंटे तक सहेजे जाते हैं और सक्रिय यात्रा फिर खोलने पर भेजे जाते हैं। कतार हटाने के लिए साझा करना बंद करें या लॉग आउट करें।",
   "Waiting for the driver’s first GPS update.": "ड्राइवर के पहले GPS अपडेट की प्रतीक्षा है।",
   "Install app": "ऐप इंस्टॉल करें",
   "Voice assistance": "आवाज़ सहायता",
@@ -318,7 +319,7 @@ function App() {
   const [session, setSession] = useState(() => {
     try { return JSON.parse(localStorage.getItem('trucklink-session') || 'null') } catch { return null }
   })
-  const [page, setPage] = useState('home')
+  const [page, setPage] = useState(session ? 'dashboard' : 'home')
   const [bookings, setBookings] = useState([])
   const [selected, setSelected] = useState(null)
   const [profile, setProfile] = useState(null)
@@ -329,7 +330,8 @@ function App() {
   const [meter, setMeter] = useState(null)
   const [matchedJobs, setMatchedJobs] = useState(null)
   const [voice, setVoice] = useState(false)
-  const [voiceLanguage, setVoiceLanguage] = useState('en-IN')
+  const [voiceLanguage, setVoiceLanguage] = useState(() => localStorage.getItem('trucklink-language') === 'hi-IN' ? 'hi-IN' : 'en-IN')
+  useEffect(()=>{localStorage.setItem('trucklink-language',voiceLanguage);document.documentElement.lang=voiceLanguage==='hi-IN'?'hi':'en'},[voiceLanguage])
   const hindi = voiceLanguage === 'hi-IN'
   const announcedLoads = useRef(new Set())
   const [notice, setNotice] = useState('')
@@ -372,6 +374,21 @@ function App() {
     }
   }, [])
   useEffect(() => { refresh() }, [refresh])
+  const restoredTracking = useRef(null)
+  useEffect(()=>{
+    if(!session || userRole!=='driver' || restoredTracking.current===session.user.id || !bookings.length)return
+    restoredTracking.current=session.user.id
+    const prefix='trucklink-gps:'+session.user.id+':'
+    for(const key of Object.keys(localStorage).filter(k=>k.startsWith(prefix))){
+      const trip=bookings.find(b=>String(b.id)===key.slice(prefix.length))
+      if(!trip || trip.status!=='in_transit' || !trip.location_sharing_consent){localStorage.removeItem(key);continue}
+      try{
+        const queued=JSON.parse(localStorage.getItem(key)||'[]').filter(p=>Date.now()-Date.parse(p.captured_at)<3600000)
+        if(!queued.length){localStorage.removeItem(key);continue}
+        setSelected(trip);setPage('booking');break
+      }catch{localStorage.removeItem(key)}
+    }
+  },[session,userRole,bookings])
   useEffect(() => {
     if (!token) return
     const timer = setInterval(() => { if (document.visibilityState === 'visible') void refresh() }, 15000)
@@ -514,8 +531,7 @@ function App() {
     const fresh = available.filter(job => !announcedLoads.current.has(job.id))
     if (!fresh.length) return
     fresh.forEach(job => announcedLoads.current.add(job.id))
-    const job = fresh[0]
-    speak(voiceLanguage === 'hi-IN' ? `नया माल: ${job.goods_type}, ${job.pickup} से ${job.destination}, किराया ${job.fare} रुपये` : `New load: ${job.goods_type}, from ${job.pickup} to ${job.destination}, fare ${job.fare} rupees`)
+    speak(fresh.map(job=>voiceLanguage === 'hi-IN' ? `नया माल: ${job.goods_type}, ${job.pickup} से ${job.destination}, किराया ${job.fare} रुपये` : `New load: ${job.goods_type}, from ${job.pickup} to ${job.destination}, fare ${job.fare} rupees`).join('. '))
   }, [available, voice, voiceLanguage, token, userRole, page])
   const estimate = (km, type) => Math.max(500, Math.round(Number(km || 0) * RATE * FACTOR[type || 'truck']))
   const selectBooking = (booking) => { setSelected(booking); setPage('booking') }
@@ -629,7 +645,8 @@ function App() {
       await new Promise((resolve,reject)=>{tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error)})
       db.close()
       if(!quiet) say(`${doc.filename} saved on this device for offline access.`)
-    } catch (issue) { problem(issue.message) }
+      return true
+    } catch (issue) { if(!quiet)problem(issue.message);return false }
   }
 
   const syncedDocuments = useRef(new Set())
@@ -640,7 +657,7 @@ function App() {
       const key=session.user.id+':'+doc.id
       if(!doc.filename.startsWith('trucklink-')||syncedDocuments.current.has(key))continue
       syncedDocuments.current.add(key)
-      void saveOffline(doc,true)
+      void saveOffline(doc,true).then(ok=>{if(!ok)syncedDocuments.current.delete(key)})
     }
   },[token,online,selectedBookingId,documentState,session])
     async function showOfflineDocs() {
@@ -707,8 +724,8 @@ function App() {
       <div className="top-actions"><span className={`network ${online ? 'is-online' : 'is-offline'}`}><i />{online ? (hindi?'ऑनलाइन':'Online') : (hindi?'ऑफ़लाइन':'Offline')}</span><button className="button button-outline button-small" onClick={install}><T>Install app</T></button>{session && <button className="avatar" onClick={() => setPage('profile')} aria-label="Profile">{session.user.name[0]}</button>}</div>
     </header>
     <div style={{padding: '8px 16px'}}>
-      <label><input type="checkbox" checked={voice} onChange={e => { setVoice(e.target.checked); if (!e.target.checked) window.speechSynthesis?.cancel() }} /> Voice assistance</label>
-      <label> Voice language <select value={voiceLanguage} onChange={e => setVoiceLanguage(e.target.value)}><option value="en-IN"><T>English</T></option><option value="hi-IN">हिन्दी</option></select></label>
+      <label><input type="checkbox" checked={voice} onChange={e => { setVoice(e.target.checked); if (!e.target.checked) window.speechSynthesis?.cancel() }} /> <T>Voice assistance</T></label>
+      <label> <T>Voice language</T> <select value={voiceLanguage} onChange={e => setVoiceLanguage(e.target.value)}><option value="en-IN"><T>English</T></option><option value="hi-IN">हिन्दी</option></select></label>
       {voice && session?.user.role === 'driver' && available.length > 0 && <button className="button button-small" onClick={() => speak(available.map(job => `${job.goods_type}, from ${job.pickup} to ${job.destination}, fare ${job.fare} rupees`).join('. '))}><T>Read available loads</T></button>}
     </div>
     {page === 'booking' && meter?.bookingId === selectedBookingId && meter && <section style={{padding: '16px'}} aria-label="Trip meter">
@@ -739,7 +756,7 @@ function App() {
         {page === 'booking' && current && !['cancelled'].includes(current.status) && (current.customer_id === session.user.id || current.driver_id === session.user.id) && <TripExtras key={current.id} booking={current} token={token} role={userRole} />}
         {page === 'demo' && DEMO_TRACKING_ENABLED && <DemoTracking onBack={() => setPage('dashboard')} />}
         {page === 'profile' && profile && <Profile profile={profile} onSave={saveProfile} />}
-        {page === 'profile' && <label><input type="checkbox" defaultChecked={localStorage.getItem('trucklink-auto-pdf:'+session.user.id)==='true'} onChange={e=>localStorage.setItem('trucklink-auto-pdf:'+session.user.id,String(e.target.checked))}/> Automatically save generated PDFs on this device</label>}
+        {page === 'profile' && <label><input type="checkbox" defaultChecked={localStorage.getItem('trucklink-auto-pdf:'+session.user.id)==='true'} onChange={e=>localStorage.setItem('trucklink-auto-pdf:'+session.user.id,String(e.target.checked))}/> <T>Automatically save generated PDFs on this device</T></label>}
         {page === 'profile' && <AdminReview token={token} />}
         {page === 'help' && <Help />}
       </main>
@@ -840,7 +857,7 @@ function BookingDetail({
         {customer && ['in_transit','delivered'].includes(booking.status) && <button className="button button-primary" onClick={() => issueCode('delivery')}><T>Create delivery verification code</T></button>}
         {!customer && ['awaiting_loading', 'delivered'].includes(booking.status) && <form className="otp-form" onSubmit={(e) => verify(e, booking, booking.status === 'delivered' ? 'delivery' : 'start')}><label>{booking.status === 'delivered' ? 'Delivery code from customer' : 'Loading code from customer'}<input name="code" inputMode="numeric" pattern="[0-9]{6}" maxLength="6" required placeholder="6-digit demo code" /></label><button className="button button-primary"><T>Verify code</T></button></form>}
         {!customer && booking.status === 'loading_verified' && <button className="button button-primary" onClick={() => perform(`/api/bookings/${booking.id}/status?status=in_transit`, { method: 'PATCH' }, 'Trip started. Share GPS during the trip.')}><T>Start trip</T></button>}
-        {!customer && booking.status === 'in_transit' && <div className="consent-box"><p><T>Live GPS shares your device location with this booking’s customer every 3 seconds while this trip is active.</T></p><button className={`button ${booking.location_sharing_consent ? 'button-danger' : 'button-primary'}`} onClick={() => setLocationConsent(booking, !booking.location_sharing_consent)}>{booking.location_sharing_consent ? 'Stop sharing my location' : 'Consent & start live tracking'}</button></div>}
+        {!customer && booking.status === 'in_transit' && <div className="consent-box"><p><T>Live GPS shares your device location with this booking’s customer every 3 seconds while this trip is active.</T> <T>Unsent fixes are stored on this device for up to one hour and retry after reopening an active trip. Stop sharing or sign out to clear the queue.</T></p><button className={`button ${booking.location_sharing_consent ? 'button-danger' : 'button-primary'}`} onClick={() => setLocationConsent(booking, !booking.location_sharing_consent)}>{booking.location_sharing_consent ? 'Stop sharing my location' : 'Consent & start live tracking'}</button></div>}
         {customer && booking.status === 'open' && <button className="button button-danger" onClick={() => perform(`/api/bookings/${booking.id}/status?status=cancelled`, { method: 'PATCH' }, 'Booking cancelled.')}><T>Cancel request</T></button>}
         {customer && !['completed', 'cancelled'].includes(booking.status) && <p className="fine-print"><T>Ask your driver to enter the code. Codes are demo-only; no SMS is sent.</T></p>}
         {booking.status === 'completed' && <div className="success"><T>Trip complete. Thank you for using TruckLink!</T></div>}
