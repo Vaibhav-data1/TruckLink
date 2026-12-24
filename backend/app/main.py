@@ -488,6 +488,8 @@ def me(user: User = Depends(current_user), db: Session = Depends(get_db)):
 def update_profile(payload: ProfileInput, user: User = Depends(current_user), db: Session = Depends(get_db)):
     user.name = payload.name.strip()
     if not user.sandbox_identity:
+        if payload.phone.strip().startswith("demo-"):
+            raise HTTPException(status_code=422, detail="Reserved sandbox identity")
         user.phone = payload.phone.strip()
     db.commit()
     db.refresh(user)
@@ -520,7 +522,7 @@ def create_booking(payload: BookingInput, user: User = Depends(require_role("cus
 
 @app.get("/api/bookings")
 def list_bookings(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    query = select(FreightRequest)
+    query = select(FreightRequest).join(User, User.id == FreightRequest.customer_id).where(User.sandbox_identity == user.sandbox_identity)
     if user.role == "customer":
         query = query.where(FreightRequest.customer_id == user.id)
     else:
@@ -531,6 +533,7 @@ def list_bookings(user: User = Depends(current_user), db: Session = Depends(get_
 @app.get("/api/bookings/{booking_id}")
 def booking_detail(booking_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     booking = get_booking(booking_id, db)
+    ensure_market_boundary(booking, user, db)
     can_view_booking(booking, user)
     result = booking_view(booking, db)
     result["payments"] = [
@@ -543,6 +546,7 @@ def booking_detail(booking_id: int, user: User = Depends(current_user), db: Sess
 @app.post("/api/bookings/{booking_id}/accept")
 def accept_booking(booking_id: int, user: User = Depends(require_role("driver")), db: Session = Depends(get_db)):
     job = get_booking(booking_id, db)
+    ensure_market_boundary(job, user, db)
     truck = db.scalar(select(Truck).where(Truck.driver_id == user.id))
     if not truck or truck.capacity_kg < job.weight_kg or truck.vehicle_type != job.vehicle_type:
         raise HTTPException(status_code=409, detail="Vehicle capacity is insufficient")
@@ -975,7 +979,7 @@ def matching_loads(user: User = Depends(require_role("driver")), db: Session = D
     if not truck:
         return []
     last = db.scalar(select(FreightRequest).where(FreightRequest.driver_id == user.id, FreightRequest.status == "completed").order_by(FreightRequest.id.desc()).limit(1))
-    jobs = list(db.scalars(select(FreightRequest).where(FreightRequest.status == "open", FreightRequest.weight_kg <= truck.capacity_kg, FreightRequest.vehicle_type == truck.vehicle_type)))
+    jobs = list(db.scalars(select(FreightRequest).join(User, User.id == FreightRequest.customer_id).where(User.sandbox_identity == user.sandbox_identity, FreightRequest.status == "open", FreightRequest.weight_kg <= truck.capacity_kg, FreightRequest.vehicle_type == truck.vehicle_type)))
     results = []
     for job in jobs:
         distance = None
@@ -1195,6 +1199,15 @@ def finalize_demo_payment(booking, user, db):
         return
     if (utc_datetime(points[0].recorded_at)-utc_datetime(booking.started_at)).total_seconds() > 30 or (utc_datetime(booking.ended_at)-utc_datetime(points[-1].recorded_at)).total_seconds() > 30:
         return
+    # Coordinates provided at booking are an additional consistency check, not proof.
+    if booking.pickup_lat is None or booking.destination_lat is None or booking.pickup_lon is None or booking.destination_lon is None:
+        return
+    if distance_metres(points[0].latitude, points[0].longitude, booking.pickup_lat, booking.pickup_lon) > 500:
+        return
+    if distance_metres(points[-1].latitude, points[-1].longitude, booking.destination_lat, booking.destination_lon) > 500:
+        return
+    if meter["observed_km"] < distance_metres(booking.pickup_lat, booking.pickup_lon, booking.destination_lat, booking.destination_lon) / 1000 * 0.9:
+        return
     settle_demo_ledger(booking, db, meter["fare_preview"]["final_paise"])
 
 
@@ -1219,6 +1232,9 @@ def demo_autopay(booking_id: int, payload: AutoPayInput, user: User = Depends(re
     booking = get_booking(booking_id, db)
     if booking.customer_id != user.id:
         raise HTTPException(status_code=404, detail="Booking not found")
+    # Serialize consent changes with other writers of this booking.
+    db.execute(update(FreightRequest).where(FreightRequest.id == booking.id).values(status=FreightRequest.status))
+    db.refresh(booking)
     if booking.status not in {"accepted", "awaiting_loading"}:
         raise HTTPException(status_code=409, detail="Set demo consent before starting")
     auth = db.get(DemoAuthorization, booking_id)
@@ -1393,3 +1409,9 @@ async def secure_response(request, call_next):
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["X-Frame-Options"] = "DENY"
     return response
+
+
+def ensure_market_boundary(booking, user, db):
+    owner = db.get(User, booking.customer_id)
+    if owner is None or owner.sandbox_identity != user.sandbox_identity:
+        raise HTTPException(status_code=404, detail="Booking not found")
