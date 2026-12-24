@@ -127,3 +127,19 @@ class V2ApiTests(unittest.TestCase):
         self.assertEqual(len(docs),1)
         with patch.object(main,"DOCUMENT_DIR",main.Path(self.tmp.name)/"missing"):
             self.assertEqual(self.client.get(docs[0]["download_url"],headers=owner).content[:5],b"%PDF-")
+
+
+    def test_concurrent_advance_is_recorded_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        owner=self.register("customer","owner")
+        driver=self.register("driver","driver")
+        job=self.client.post("/api/bookings",headers=owner,json={"pickup":"Dabra","destination":"Gwalior","goods_type":"Boxes","weight_kg":500,"distance_km":120}).json()
+        base="/api/bookings/"+str(job["id"])
+        self.assertEqual(self.client.post(base+"/accept",headers=driver).status_code,200)
+        def advance(_):
+            return self.client.post(base+"/payment?kind=deposit",headers=owner).status_code
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results=list(pool.map(advance,range(4)))
+        self.assertEqual(results.count(200),1,results)
+        self.assertEqual(results.count(409),3,results)
+        self.assertEqual(self.client.get(base,headers=owner).json()["paid"],2700)
