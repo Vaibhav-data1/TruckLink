@@ -1033,17 +1033,30 @@ def road_estimate(lat, lon, dest_lat, dest_lon):
     base = os.getenv("TRUCKLINK_PRIVATE_OSRM_URL", "").rstrip("/")
     if not base:
         return None
-    from urllib.request import urlopen
+    from urllib.parse import urlsplit
+    from http.client import HTTPConnection, HTTPSConnection, HTTPException as HTTPClientError
+    connection = None
     try:
-        with urlopen(f"{base}/route/v1/driving/{lon},{lat};{dest_lon},{dest_lat}?overview=false&steps=false", timeout=3) as response:
-            data = json.loads(response.read(100000))
+        endpoint = urlsplit(base)
+        if endpoint.scheme not in {"http", "https"} or not endpoint.hostname or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment:
+            return None
+        factory = HTTPSConnection if endpoint.scheme == "https" else HTTPConnection
+        connection = factory(endpoint.hostname, endpoint.port, timeout=3)
+        connection.request("GET", f"{endpoint.path}/route/v1/driving/{lon},{lat};{dest_lon},{dest_lat}?overview=false&steps=false", headers={"Accept":"application/json"})
+        response = connection.getresponse()
+        if response.status != 200:
+            return None
+        data = json.loads(response.read(100000))
         route = data["routes"][0]
         distance, duration = float(route["distance"]), float(route["duration"])
         if not (0 <= distance <= 10000000 and 0 <= duration <= 2000000):
             return None
         return distance / 1000, round(duration / 60)
-    except (OSError, ValueError, KeyError, IndexError, TypeError):
+    except (OSError, ValueError, KeyError, IndexError, TypeError, HTTPClientError):
         return None
+    finally:
+        if connection is not None:
+            connection.close()
 
 
 class DemoServiceInput(BaseModel):
