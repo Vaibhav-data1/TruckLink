@@ -1507,11 +1507,11 @@ def allow_auth_attempt(ip):
         insert = pg_insert if db.bind.dialect.name == "postgresql" else sqlite_insert
         stmt = insert(AuthWindow).values(key=key,bucket=bucket,count=1)
         stmt = stmt.on_conflict_do_update(index_elements=["key","bucket"],set_={"count":AuthWindow.count+1},where=AuthWindow.count < limit)
-        result = db.execute(stmt)
+        accepted = db.execute(stmt.returning(AuthWindow.count)).scalar_one_or_none()
         if secrets.randbelow(100) == 0:
             db.execute(delete(AuthWindow).where(AuthWindow.bucket < bucket-5))
         db.commit()
-        return result.rowcount == 1
+        return accepted is not None
 
 
 def lock_booking(booking, db):
