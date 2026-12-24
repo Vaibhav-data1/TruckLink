@@ -18,12 +18,24 @@ export function startLiveTracking({
   onError,
   intervalMs = TRACKING_INTERVAL_MS,
   queueOffline = false,
+  queueStorage = null,
+  queueKey = null,
   setIntervalFn = globalThis.setInterval,
   clearIntervalFn = globalThis.clearInterval,
 }) {
   if (!geolocation?.watchPosition) throw new Error('This device does not support GPS location sharing.')
   let latest = null
   const pending = []
+  if (queueOffline && queueStorage && queueKey) {
+    try {
+      const saved = JSON.parse(queueStorage.getItem(queueKey) || '[]')
+      if (Array.isArray(saved)) pending.push(...saved.filter(p => p && typeof p.sample_id === 'string' && Number.isFinite(p.latitude) && Number.isFinite(p.longitude) && Date.now()-Date.parse(p.captured_at) <= 3600000 && Date.parse(p.captured_at) <= Date.now()+5000).slice(-1200))
+    } catch { /* storage unavailable; continue in memory */ }
+  }
+  const persist = () => {
+    if (!queueStorage || !queueKey) return
+    try { if(pending.length) queueStorage.setItem(queueKey,JSON.stringify(pending)); else queueStorage.removeItem(queueKey) } catch { /* storage unavailable */ }
+  }
   let queuedId = null
   let inFlight = false
   let stopped = false
@@ -31,10 +43,10 @@ export function startLiveTracking({
   let timerId
   let requestController
 
-  const stop = () => {
+  const stop = (preserve = false) => {
     if (stopped) return
     stopped = true
-    pending.length = 0
+    if (!preserve) { pending.length = 0; persist() }
     latest = null
     if (timerId !== undefined) clearIntervalFn(timerId)
     if (watchId !== undefined) geolocation.clearWatch(watchId)
@@ -56,8 +68,10 @@ export function startLiveTracking({
       queuedId = latest.sample_id
       pending.push(latest)
       if (pending.length > 1200) pending.shift()
+      persist()
     }
     while (pending.length && Date.now() - Date.parse(pending[0].captured_at) > 3600000) pending.shift()
+    persist()
     if (queueOffline ? !pending.length : !latest) return
     inFlight = true
     requestController = new AbortController()
@@ -68,10 +82,11 @@ export function startLiveTracking({
         if (!point) break
         try {
           const result = await send(point, requestController.signal)
-          if (queueOffline) pending.shift()
+          if (queueOffline) {pending.shift();persist()}
           if (!stopped) onLocation?.(result, point)
         } catch (error) {
-          if (queueOffline && error?.status === 422) {pending.shift();continue}
+          if (queueOffline && error?.status === 422) {pending.shift();persist();continue}
+          if (queueOffline && [401,403,404,409].includes(error?.status)) {stop();throw error}
           throw error
         }
       }
