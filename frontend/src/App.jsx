@@ -9,6 +9,91 @@ const API = import.meta.env.VITE_API_URL === 'same-origin' ? '' : import.meta.en
   || (import.meta.env.PROD ? 'https://trucklink-96g9.onrender.com' : 'http://localhost:8000')
 const DEMO_TRACKING_ENABLED = !import.meta.env.PROD && import.meta.env.VITE_DEMO_TRACKING === 'true'
 const HINDI = {
+"Sign in to continue":"जारी रखने के लिए लॉग इन करें",
+"Your session expired. Please sign in again":"आपका सत्र समाप्त हुआ। फिर लॉग इन करें।",
+"Booking not found":"बुकिंग नहीं मिली",
+"Public staging permits synthetic accounts only":"सार्वजनिक डेमो में केवल नकली खाते उपलब्ध हैं",
+"Reserved sandbox identity":"यह डेमो पहचान आरक्षित है",
+"An account with this email already exists":"इस ईमेल का खाता पहले से है",
+"Email or password is incorrect":"ईमेल या पासवर्ड गलत है",
+"Provide both latitude and longitude or neither":"अक्षांश और देशांतर दोनों दें या दोनों खाली छोड़ें",
+"Vehicle capacity is insufficient":"वाहन की क्षमता पर्याप्त नहीं है",
+"This job is no longer available":"यह काम अब उपलब्ध नहीं है",
+"This trip is not ready for verification":"यात्रा अभी सत्यापन के लिए तैयार नहीं है",
+"Wait 30 seconds before generating another code":"नया कोड बनाने से पहले 30 सेकंड रुकें",
+"No active verification code for this trip":"इस यात्रा का सक्रिय कोड नहीं है",
+"Verification code expired. Ask the customer for a new one.":"कोड समाप्त हो गया। ग्राहक से नया कोड माँगें।",
+"Request a fresh verification code":"नया सत्यापन कोड माँगें",
+"Verification code is incorrect":"सत्यापन कोड गलत है",
+"This booking cannot be cancelled":"यह बुकिंग रद्द नहीं की जा सकती",
+"Verify loading before starting this trip":"यात्रा शुरू करने से पहले लोडिंग सत्यापित करें",
+"Automatic sandbox payment is enabled":"स्वचालित डेमो भुगतान चालू है",
+"A deposit is available after a driver accepts":"चालक के स्वीकार करने के बाद अग्रिम भुगतान उपलब्ध है",
+"Deposit has already been recorded":"अग्रिम भुगतान पहले दर्ज हो चुका है",
+"Advance required; pre-arrival payment available once during a trip":"पहले अग्रिम भुगतान करें। आगमन से पहले भुगतान एक बार उपलब्ध है।",
+"Settlement is available after delivery verification":"डिलीवरी सत्यापन के बाद अंतिम भुगतान उपलब्ध है",
+"Settlement has already been recorded":"अंतिम भुगतान दर्ज हो चुका है",
+"No balance remains":"कोई शेष राशि नहीं है",
+"Payment stage already recorded":"भुगतान चरण पहले दर्ज हो चुका है",
+"Location sharing is only available during your active trip":"स्थान केवल सक्रिय यात्रा में साझा कर सकते हैं",
+"Location sharing is no longer active":"स्थान साझा करना अब सक्रिय नहीं है",
+"GPS capture time outside active trip window":"GPS समय सक्रिय यात्रा सीमा के बाहर है",
+"Location sharing is only available during an active trip":"स्थान केवल सक्रिय यात्रा में साझा कर सकते हैं",
+"Location is not available before the trip starts":"यात्रा शुरू होने से पहले स्थान उपलब्ध नहीं है",
+"Location history is not available before the trip starts":"यात्रा से पहले स्थान इतिहास उपलब्ध नहीं है",
+"History limit must be between 1 and 500":"इतिहास सीमा 1 से 500 के बीच होनी चाहिए",
+"Tracking number not found":"ट्रैकिंग नंबर नहीं मिला",
+"Upload a PDF document":"PDF दस्तावेज़ अपलोड करें",
+"PDF must be 10 MB or smaller":"PDF 10 MB या उससे छोटा होना चाहिए",
+"The uploaded file is not a valid PDF":"अपलोड की गई फ़ाइल मान्य PDF नहीं है",
+"Document not found":"दस्तावेज़ नहीं मिला",
+"Document file is not available":"दस्तावेज़ फ़ाइल उपलब्ध नहीं है",
+"Feedback requires a completed, unrated trip":"समीक्षा के लिए पूरी और बिना रेटिंग वाली यात्रा चाहिए",
+"Delivery has not been verified":"डिलीवरी सत्यापित नहीं हुई है",
+"Driver account service only":"केवल चालक खाते के लिए सेवा",
+"Demo recharge must be 100 to 10000 rupees":"डेमो रिचार्ज ₹100 से ₹10000 के बीच होना चाहिए",
+"Customer booking required":"ग्राहक बुकिंग आवश्यक है",
+"One demo coverage selection before loading; cargo value required":"लोडिंग से पहले एक डेमो कवरेज चुनें और माल का मूल्य दें",
+"Demo coverage, delivery and claim description required":"डेमो कवरेज, डिलीवरी और दावे का विवरण आवश्यक है",
+"Provide up to ten intermediate stops before acceptance":"स्वीकार करने से पहले अधिकतम दस पड़ाव दें",
+"Verify loading first":"पहले लोडिंग सत्यापित करें",
+"Set demo consent before starting":"शुरू करने से पहले डेमो सहमति दें",
+"Local demo OTP is disabled":"स्थानीय डेमो OTP बंद है",
+"Invalid credentials":"लॉगिन जानकारी गलत है",
+"Invalid or expired challenge":"कोड अनुरोध अमान्य है या समाप्त हो गया",
+"Invalid code":"कोड गलत है",
+"Administrator access required":"प्रशासक की अनुमति आवश्यक है",
+"Open dispute required":"खुला विवाद आवश्यक है",
+"Pending demo claim or verification required":"लंबित डेमो दावा या सत्यापन आवश्यक है",
+"Already reviewed":"समीक्षा पहले हो चुकी है",
+"Completed trip required":"पूर्ण यात्रा आवश्यक है",
+"No pending automatic sandbox settlement":"कोई लंबित स्वचालित डेमो भुगतान नहीं है",
+"Odometer reading unavailable at this trip stage":"इस चरण में ओडोमीटर रीडिंग उपलब्ध नहीं है",
+"Confirmed reading cannot be changed":"पुष्टि की गई रीडिंग बदली नहीं जा सकती",
+"Confirmed start and increasing unconfirmed end reading required":"पुष्टि की गई शुरुआती और उससे अधिक अपुष्ट अंतिम रीडिंग चाहिए",
+"No reading to confirm at this trip stage":"इस चरण में पुष्टि के लिए रीडिंग नहीं है",
+"Driver must submit reading first":"चालक को पहले रीडिंग दर्ज करनी होगी",
+"Too many requests; try again later":"बहुत अधिक अनुरोध हैं। बाद में प्रयास करें।",
+"Use generated demo PDFs in public staging; do not upload personal documents":"सार्वजनिक डेमो में बने PDF उपयोग करें, निजी दस्तावेज़ अपलोड न करें",
+"Something went wrong. Please try again.":"कुछ गड़बड़ हुई। फिर प्रयास करें।",
+"Estimated arrival is near. Confirm actual location before delivery.":"अनुमानित आगमन निकट है। डिलीवरी से पहले वास्तविक स्थान की पुष्टि करें।",
+"Record saved.":"रिकॉर्ड सहेजा गया।",
+"Review recorded":"समीक्षा दर्ज हुई",
+"Local demo code returned. No SMS or email was sent.":"स्थानीय डेमो कोड मिला। SMS या ईमेल नहीं भेजा गया।",
+"Synthetic identity created; no real email or phone is used.":"नकली पहचान बनाई गई। वास्तविक ईमेल या फ़ोन का उपयोग नहीं हुआ।",
+"Sandbox mileage settlement recorded":"डेमो दूरी भुगतान दर्ज हुआ",
+"No offline PDFs saved yet. Open a booking and choose “Save offline”.":"अभी कोई ऑफ़लाइन PDF नहीं है। बुकिंग खोलें और ऑफ़लाइन सहेजें।",
+"Open your browser menu and choose “Install app” or “Add to Home screen”.":"ब्राउज़र मेनू खोलें और ऐप इंस्टॉल करें या होम स्क्रीन में जोड़ें।",
+"Signed out locally. Online sign-out revokes all account sessions. Offline documents remain saved on this device.":"लॉग आउट हो गया। ऑनलाइन लॉग आउट सभी सत्र रद्द करता है। ऑफ़लाइन दस्तावेज़ इस डिवाइस पर रहते हैं।",
+"Finding a driver":"चालक की खोज",
+"Driver accepted":"चालक ने स्वीकार किया",
+"Waiting for loading verification":"लोडिंग सत्यापन बाकी",
+"Load verified":"लोडिंग सत्यापित",
+"Delivery verification needed":"डिलीवरी सत्यापन आवश्यक",
+"Cancelled":"रद्द",
+"Changes saved.":"बदलाव सहेजे गए।",
+"Profile updated.":"प्रोफ़ाइल अपडेट हुई।",
+
   "Odometer evidence":"ओडोमीटर साक्ष्य","Start reading":"शुरुआती रीडिंग","End reading":"अंतिम रीडिंग","Confirmed":"पुष्टि हुई","Unconfirmed":"पुष्टि बाकी","Attested distance":"पुष्टि की गई दूरी","Vehicle odometer reading (km)":"वाहन ओडोमीटर रीडिंग (किमी)","Record odometer":"ओडोमीटर दर्ज करें","Confirm observed reading":"देखी गई रीडिंग की पुष्टि करें","Confirm only a reading you have checked. Participant confirmation is not certified mileage.":"केवल जाँची गई रीडिंग की पुष्टि करें। यह प्रमाणित दूरी नहीं है।",
   "Unsent fixes are stored on this device for up to one hour and retry after reopening an active trip. Stop sharing or sign out to clear the queue.": "न भेजे गए GPS स्थान इस डिवाइस पर एक घंटे तक सहेजे जाते हैं और सक्रिय यात्रा फिर खोलने पर भेजे जाते हैं। कतार हटाने के लिए साझा करना बंद करें या लॉग आउट करें।",
   "Waiting for the driver’s first GPS update.": "ड्राइवर के पहले GPS अपडेट की प्रतीक्षा है।",
@@ -213,7 +298,8 @@ const HINDI = {
   "Record decision": "निर्णय दर्ज करें"
 }
 const LanguageContext = createContext(false)
-function T({children}){return useContext(LanguageContext)?(HINDI[children]||children):children}
+function T({children}){return useContext(LanguageContext)?translateHindi(children):children}
+function translateHindi(value){if(typeof value!=='string')return value; if(HINDI[value])return HINDI[value]; const rules=[[/^Welcome, (.+)!$/, 'स्वागत है, $1!'],[/^Request created. Estimated fare: ₹(.+)\.$/, 'अनुरोध बना। अनुमानित किराया: ₹$1।'],[/^(.+) saved on this device for offline access\.$/, '$1 ऑफ़लाइन उपयोग के लिए सहेजा गया।'],[/^(.+) opened from this device\.$/, '$1 इस डिवाइस से खोले गए।']];for(const [pattern, replacement] of rules){if(pattern.test(value))return value.replace(pattern,replacement)}return value}
 const CURRENT_YEAR = new Date().getFullYear()
 const CURRENT_HOUR = new Date().getHours()
 const RATE = 20
@@ -321,6 +407,8 @@ function App() {
     try { return JSON.parse(localStorage.getItem('trucklink-session') || 'null') } catch { return null }
   })
   const [page, setPage] = useState(session ? 'dashboard' : 'home')
+  const [publicStaging,setPublicStaging] = useState(false)
+  useEffect(()=>{api('/api/auth/demo-config').then(x=>setPublicStaging(!!x.staging)).catch(()=>{})},[])
   const [bookings, setBookings] = useState([])
   const [selected, setSelected] = useState(null)
   const [profile, setProfile] = useState(null)
@@ -736,12 +824,13 @@ function App() {
       <p>Duration: {meter.elapsed_seconds == null ? 'Unavailable' : Math.floor(meter.elapsed_seconds / 60) + ' min ' + meter.elapsed_seconds % 60 + ' sec'} · GPS gaps: {meter.gps_gaps}</p>
       <p>Indicative fare: ₹{(meter.fare_preview.final_paise / 100).toFixed(2)} (preview only, not a charge)</p>
     </section>}
-    {notice && <div className="notice" role="status">{notice}<button onClick={() => setNotice('')} aria-label="Dismiss">×</button></div>}
-    {error && <div className="alert" role="alert">{error}<button onClick={() => setError('')} aria-label="Dismiss">×</button></div>}
+    {notice && <div className="notice" role="status">{hindi?translateHindi(notice):notice}<button onClick={() => setNotice('')} aria-label="Dismiss">×</button></div>}
+    {error && <div className="alert" role="alert">{hindi?translateHindi(error):error}<button onClick={() => setError('')} aria-label="Dismiss">×</button></div>}
 
+    {publicStaging && <p className="notice">{hindi?"सार्वजनिक शैक्षणिक डेमो — केवल काल्पनिक माल, पते और पहचान उपयोग करें।":"Public academic staging — use fictional cargo, addresses and identities only. No real money or personal documents."}</p>}
     {!session && page === 'home' && <Landing setPage={setPage} showOfflineDocs={showOfflineDocs} />}
-    {!session && ['login', 'register'].includes(page) && <Auth page={page} setPage={setPage} onSubmit={authenticate} />}
-    {!session && page === 'login' && <DemoOtpLogin onLogin={result => {localStorage.setItem('trucklink-session',JSON.stringify(result));setSession(result);setPage('dashboard')}} />}
+    {!session && !publicStaging && ['login', 'register'].includes(page) && <Auth page={page} setPage={setPage} onSubmit={authenticate} />}
+    {!session && (page === 'login' || (publicStaging && page === 'register')) && <DemoOtpLogin onLogin={result => {localStorage.setItem('trucklink-session',JSON.stringify(result));setSession(result);setPage('dashboard')}} />}
     {session && <div className="layout">
       <aside className="sidebar">
         <div className="sidebar-user"><span className="avatar avatar-large">{session.user.name[0]}</span><div><strong>{session.user.name}</strong><small>{session.user.role === 'customer' ? 'Goods owner' : 'Truck driver'}</small></div></div>
@@ -846,7 +935,7 @@ function BookingDetail({
     : getTrackingStatus(booking.status, null, now)
   const statusClass = status.toLowerCase().replaceAll(' ', '-')
   const timestamp = locationData?.recorded_at
-  return <div className="page-wrap"><button className="back-link" onClick={() => history.back()}>← Back to trips</button><div className="page-heading"><div><span className="eyebrow">BOOKING TL-{String(booking.id).padStart(4, '0')}</span><h1>{booking.pickup} <i>→</i> {booking.destination}</h1><p>{booking.goods_type} · {booking.weight_kg.toLocaleString('en-IN')} kg · {booking.distance_km} km estimated</p></div><span className="status-tag">{LABEL[booking.status]}</span></div>
+  return <div className="page-wrap"><button className="back-link" onClick={() => history.back()}>← Back to trips</button><div className="page-heading"><div><span className="eyebrow">BOOKING TL-{String(booking.id).padStart(4, '0')}</span><h1>{booking.pickup} <i>→</i> {booking.destination}</h1><p>{booking.goods_type} · {booking.weight_kg.toLocaleString('en-IN')} kg · {booking.distance_km} km estimated</p></div><span className="status-tag"><T>{LABEL[booking.status]}</T></span></div>
     <div className="tracking-number-card"><span><T>TRACKING NUMBER</T></span><strong>{booking.tracking_number}</strong><small><T>Share this number only with the customer or assigned driver.</T></small></div>
     <div className="detail-grid"><section className="panel"><div className="section-heading"><div><h2><T>Trip progress</T></h2><p><T>Both sides confirm important trip steps.</T></p></div></div>
       <ol className="progress">{[['accepted', 'Driver accepts'], ['loading_verified', 'Loading verified'], ['in_transit', 'Trip in progress'], ['completed', 'Delivery verified']].map(([key, label], index) => {
@@ -939,7 +1028,7 @@ function DriverServices({token}) {
     {earnings && <p>Completed trips: {earnings.completed_trips} · Estimated gross: ₹{earnings.estimated_gross_rupees} · Sandbox payouts: ₹{earnings.sandbox_payout_rupees ?? 0} · Real payouts: ₹0</p>}
     <form onSubmit={e => {e.preventDefault(); void submit('fastag', Number(new FormData(e.currentTarget).get('amount')))}}><label><T>Demo FASTag recharge (₹)</T><input name="amount" type="number" min="100" max="10000" required /></label><button className="button button-outline"><T>Record demo recharge</T></button></form>
     <button className="button button-outline" onClick={() => submit('verification')}><T>Request demo verification</T></button>
-    <p role="status">{result}</p><p><T>Sandbox only. No toll balance or verified identity is issued.</T></p>
+    <p role="status"><T>{result}</T></p><p><T>Sandbox only. No toll balance or verified identity is issued.</T></p>
   </section>
 }
 
@@ -1004,7 +1093,7 @@ function TripExtras({booking,token,role}) {
     {role==='customer' && ['accepted','awaiting_loading'].includes(booking.status) && <form onSubmit={e=>{e.preventDefault();const d=new FormData(e.currentTarget);void post('/api/demo/services',{kind:'insurance',booking_id:booking.id,amount:Number(d.get('value')),coverage:Number(d.get('coverage'))})}}><label><T>Declared cargo value (₹)</T><input name="value" type="number" min="1" required/></label><label><T>Demo coverage</T><select name="coverage"><option>50</option><option>60</option></select></label><button className="button button-outline"><T>Record demo coverage</T></button></form>}
     {role==='customer' && ['delivered','completed'].includes(booking.status) && <form onSubmit={e=>{e.preventDefault();void post('/api/demo/services',{kind:'claim',booking_id:booking.id,note:new FormData(e.currentTarget).get('note')})}}><label><T>Demo insurance claim</T><textarea name="note" required maxLength="2000"/></label><button className="button button-outline"><T>Submit demo claim</T></button></form>}
     <p><a href="tel:112"><T>Call emergency services (112 in India)</T></a> · TruckLink does not dispatch assistance.</p>
-    <p role="status">{result}</p><small><T>Insurance and financial features are academic simulations, not actual policies or transactions.</T></small>
+    <p role="status"><T>{result}</T></p><small><T>Insurance and financial features are academic simulations, not actual policies or transactions.</T></small>
   </section>
 }
 
@@ -1029,7 +1118,7 @@ function DemoOtpLogin({onLogin}) {
   {identity&&<p><button onClick={()=>setIdentifier(identity.email)}><T>Use demo email</T></button> <button onClick={()=>setIdentifier(identity.phone)}><T>Use demo phone</T></button></p>}<form onSubmit={submit}>
     {!challenge?<><label><T>Phone or email</T><input name="identifier" value={identifier} onChange={e=>setIdentifier(e.target.value)} required/></label><label><T>Password (existing accounts only)</T><input name="password" type="password"/></label></>:<><p>Demo code: {challenge.demo_code}</p><label><T>Code</T><input name="code" pattern="[0-9]{6}" required/></label></>}
     <button className="button button-outline">{challenge?'Verify demo code':'Request demo code'}</button>
-  </form><p role="status">{result}</p></section>
+  </form><p role="status"><T>{result}</T></p></section>
 }
 function AdminReview({token}) {
   const [data,setData]=useState(null)
@@ -1046,7 +1135,7 @@ function AdminReview({token}) {
     {(data.mileage || []).map(d=><form key={d.id} onSubmit={async e=>{e.preventDefault();const values=new FormData(e.currentTarget);try{await api(`/api/admin/mileage/${d.id}`,{token,method:'POST',body:JSON.stringify({reviewed_km:Number(values.get('km')),note:values.get('note')})});setResult('Sandbox mileage settlement recorded');void load()}catch(err){setResult(err.message)}}}><p>Mileage review: {d.tracking_number} · Estimated {d.estimated_km} km · Attested {d.odometer?.distance_km??'—'} km</p><label><T>Independently reviewed distance (km)</T><input name="km" type="number" min="0.001" max="10000" step="any" required/></label><label><T>Evidence and review reason</T><textarea name="note" minLength="10" maxLength="1000" required/></label><button className="button button-outline"><T>Finalize simulated ledger</T></button></form>)}
     {data.disputes.map(d=><div key={d.id}><p>Dispute #{d.id}: {d.reason} — {d.status}</p>{d.status==='open'&&<form onSubmit={e=>decide(e,'dispute',d.id)}><input name="status" type="hidden" value="resolved"/><label><T>Resolution note</T><input name="note" required minLength="3"/></label><button><T>Resolve</T></button></form>}</div>)}
     {data.services.map(d=><div key={d.id}><p>{d.kind} #{d.id}: {d.status}</p>{['demo_review_requested','demo_claim_submitted'].includes(d.status)&&<form onSubmit={e=>decide(e,'service',d.id)}><select name="status"><option value="approved"><T>approved</T></option><option value="rejected"><T>rejected</T></option></select><label><T>Review note</T><input name="note" required minLength="3"/></label><button><T>Record decision</T></button></form>}</div>)}
-    <p role="status">{result}</p>
+    <p role="status"><T>{result}</T></p>
   </section>
 }
 export default App
