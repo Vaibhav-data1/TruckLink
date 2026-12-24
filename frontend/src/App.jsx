@@ -5,7 +5,7 @@ import './App.css'
 import { getTrackingStatus, startLiveTracking, startLocationPolling, TRACKING_INTERVAL_MS } from './tracking.js'
 import { DEMO_BOOKING, DEMO_ROUTE, demoLocationAt } from './demoTracking.js'
 
-const API = import.meta.env.VITE_API_URL
+const API = import.meta.env.VITE_API_URL === 'same-origin' ? '' : import.meta.env.VITE_API_URL
   || (import.meta.env.PROD ? 'https://trucklink-96g9.onrender.com' : 'http://localhost:8000')
 const DEMO_TRACKING_ENABLED = !import.meta.env.PROD && import.meta.env.VITE_DEMO_TRACKING === 'true'
 const HINDI = {
@@ -695,18 +695,19 @@ function App() {
     setInstallPrompt(null)
   }
 
-  function signOut() {
+  async function signOut() {
     for (const key of Object.keys(localStorage)) if(key.startsWith(`trucklink-gps:${session?.user.id}:`)) localStorage.removeItem(key)
     if (selected?.status === 'in_transit' && selected.location_sharing_consent && token) {
       void api(`/api/bookings/${selected.id}/location/consent`, {
         token, method: 'POST', body: JSON.stringify({ consent: false }), keepalive: true,
       }).catch((issue) => console.error('Could not revoke location consent during sign out:', issue))
     }
+    if(token) {try {await api('/api/auth/logout',{token,method:'POST'})}catch{ /* local sign-out still works offline */ }}
     announcedLoads.current.clear()
     window.speechSynthesis?.cancel()
     localStorage.removeItem('trucklink-session')
     setSession(null); setSelected(null); setBookings([]); setLocationData(null); setRoutePoints([]); setDocumentState({bookingId:null,documents:[]}); setPage('home')
-    say('Signed out. Offline documents remain saved on this device.')
+    say('Signed out locally. Online sign-out revokes all account sessions. Offline documents remain saved on this device.')
   }
 
   const current = selected ? (bookings.find((b) => b.id === selected.id) || selected) : null
