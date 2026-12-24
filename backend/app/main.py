@@ -183,6 +183,15 @@ class DemoAuthorization(Base):
     payout_paise: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
+class MileageEvidence(Base):
+    __tablename__ = "mileage_evidence"
+    booking_id: Mapped[int] = mapped_column(ForeignKey("freight_requests.id"), primary_key=True)
+    start_km: Mapped[float | None] = mapped_column(Float, nullable=True)
+    end_km: Mapped[float | None] = mapped_column(Float, nullable=True)
+    start_confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
+    end_confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
 class LoginChallenge(Base):
     __tablename__ = "login_challenges"
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -1239,7 +1248,13 @@ def finalize_demo_payment(booking, user, db):
         return
     if meter["observed_km"] < distance_metres(booking.pickup_lat, booking.pickup_lon, booking.destination_lat, booking.destination_lon) / 1000 * 0.9:
         return
-    settle_demo_ledger(booking, db, meter["fare_preview"]["final_paise"])
+    evidence = db.get(MileageEvidence, booking.id)
+    if not evidence or not evidence.start_confirmed or not evidence.end_confirmed or evidence.start_km is None or evidence.end_km is None:
+        return
+    odometer_km = evidence.end_km - evidence.start_km
+    if odometer_km <= 0 or abs(odometer_km-meter["observed_km"]) > max(2, odometer_km*0.05):
+        return
+    settle_demo_ledger(booking, db, demo_fare(booking, odometer_km)["final_paise"])
 
 
 def settle_demo_ledger(booking, db, final):
@@ -1360,7 +1375,7 @@ class AdminDecision(BaseModel):
 @app.get("/api/admin/review")
 def admin_review(user: User = Depends(require_admin), db: Session = Depends(get_db)):
     pending_mileage = list(db.scalars(select(FreightRequest).join(DemoAuthorization, DemoAuthorization.booking_id == FreightRequest.id).where(FreightRequest.status == "completed", DemoAuthorization.enabled == True, DemoAuthorization.final_paise.is_(None)).limit(100)))
-    return {"mileage": [{"id": b.id, "tracking_number": b.tracking_number, "estimated_km": b.distance_km} for b in pending_mileage], "disputes": [{"id": d.id, "booking_id": d.booking_id, "reason": d.reason, "status": d.status} for d in db.scalars(select(TripDispute).order_by(TripDispute.id.desc()).limit(100))],
+    return {"mileage": [{"id": b.id, "tracking_number": b.tracking_number, "estimated_km": b.distance_km, "odometer": mileage_view(db.get(MileageEvidence,b.id))} for b in pending_mileage], "disputes": [{"id": d.id, "booking_id": d.booking_id, "reason": d.reason, "status": d.status} for d in db.scalars(select(TripDispute).order_by(TripDispute.id.desc()).limit(100))],
             "services": [{"id": d.id, "kind": d.kind, "user_id": d.user_id, **json.loads(d.data)} for d in db.scalars(select(DemoServiceRecord).where(DemoServiceRecord.kind.in_(["claim","verification"])).order_by(DemoServiceRecord.id.desc()).limit(100))]}
 
 
@@ -1481,3 +1496,71 @@ def lock_booking(booking, db):
     # All payment stages and OTP transitions use the same booking lock order.
     db.execute(update(FreightRequest).where(FreightRequest.id == booking.id).values(status=FreightRequest.status))
     db.refresh(booking)
+
+
+class OdometerInput(BaseModel):
+    stage: Literal["start", "end"]
+    reading_km: float = Field(ge=0, le=10000000, allow_inf_nan=False)
+
+
+class OdometerConfirm(BaseModel):
+    stage: Literal["start", "end"]
+
+
+def mileage_view(row):
+    if not row:
+        return {"start_km":None,"end_km":None,"start_confirmed":False,"end_confirmed":False,"distance_km":None,"source":"participant_attested"}
+    return {"start_km":row.start_km,"end_km":row.end_km,"start_confirmed":row.start_confirmed,"end_confirmed":row.end_confirmed,
+            "distance_km":round(row.end_km-row.start_km,3) if row.start_km is not None and row.end_km is not None else None,
+            "source":"participant_attested"}
+
+
+@app.get("/api/bookings/{booking_id}/odometer")
+def get_odometer(booking_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    booking = get_booking(booking_id,db)
+    if not is_booking_participant(booking,user):
+        raise HTTPException(status_code=404,detail="Booking not found")
+    return mileage_view(db.get(MileageEvidence,booking.id))
+
+
+@app.post("/api/bookings/{booking_id}/odometer")
+def record_odometer(booking_id: int, payload: OdometerInput, user: User = Depends(require_role("driver")), db: Session = Depends(get_db)):
+    booking=get_booking(booking_id,db)
+    if booking.driver_id != user.id:
+        raise HTTPException(status_code=404,detail="Booking not found")
+    lock_booking(booking,db)
+    if booking.status not in ({"accepted","awaiting_loading"} if payload.stage=="start" else {"in_transit","delivered"}):
+        raise HTTPException(status_code=409,detail="Odometer reading unavailable at this trip stage")
+    row=db.get(MileageEvidence,booking.id)
+    if not row:
+        row=MileageEvidence(booking_id=booking.id)
+        db.add(row)
+    if payload.stage=="start":
+        if row.start_confirmed:
+            raise HTTPException(status_code=409,detail="Confirmed reading cannot be changed")
+        row.start_km=payload.reading_km
+    else:
+        if not row.start_confirmed or row.start_km is None or not row.start_km < payload.reading_km <= row.start_km+10000 or row.end_confirmed:
+            raise HTTPException(status_code=409,detail="Confirmed start and increasing unconfirmed end reading required")
+        row.end_km=payload.reading_km
+    db.commit()
+    return mileage_view(row)
+
+
+@app.post("/api/bookings/{booking_id}/odometer/confirm")
+def confirm_odometer(booking_id: int, payload: OdometerConfirm, user: User = Depends(require_role("customer")), db: Session = Depends(get_db)):
+    booking=get_booking(booking_id,db)
+    if booking.customer_id != user.id:
+        raise HTTPException(status_code=404,detail="Booking not found")
+    lock_booking(booking,db)
+    row=db.get(MileageEvidence,booking.id)
+    if not row or booking.status not in ({"accepted","awaiting_loading"} if payload.stage=="start" else {"in_transit","delivered"}):
+        raise HTTPException(status_code=409,detail="No reading to confirm at this trip stage")
+    if payload.stage=="start" and row.start_km is not None:
+        row.start_confirmed=True
+    elif payload.stage=="end" and row.end_km is not None:
+        row.end_confirmed=True
+    else:
+        raise HTTPException(status_code=409,detail="Driver must submit reading first")
+    db.commit()
+    return mileage_view(row)
