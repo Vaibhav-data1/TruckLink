@@ -8,25 +8,26 @@ import secrets
 import uuid
 from decimal import Decimal, ROUND_HALF_UP
 import time
-import threading
-from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response
+from starlette.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
-from sqlalchemy import BigInteger, LargeBinary, Boolean, Float, ForeignKey, Index, Integer, String, Text, create_engine, inspect, select, text, update
+from sqlalchemy import delete, BigInteger, LargeBinary, Boolean, Float, ForeignKey, Index, Integer, String, Text, create_engine, inspect, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./trucklink.db")
 if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
+elif DATABASE_URL.startswith("postgresql://"):
+    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
 if DATABASE_URL.startswith("sqlite"):
     engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
 else:
@@ -34,6 +35,8 @@ else:
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 TOKEN_SECRET = os.getenv("JWT_SECRET", "local-development-secret-change-me")
 DEMO_OTP = os.getenv("DEMO_OTP", "true").lower() == "true"
+if os.getenv("TRUCKLINK_ENV") == "staging" and (len(TOKEN_SECRET)<32 or TOKEN_SECRET=="local-development-secret-change-me" or not DATABASE_URL.startswith("postgresql+psycopg://")):
+    raise RuntimeError("Public staging requires a strong secret and dedicated PostgreSQL database")
 if os.getenv("TRUCKLINK_ENV") == "production":
     if len(TOKEN_SECRET) < 32 or TOKEN_SECRET == "local-development-secret-change-me" or DEMO_OTP or os.getenv("ENABLE_LOCAL_LOGIN_OTP", "false").lower() == "true" or os.getenv("CORS_ORIGINS", "*") == "*":
         raise RuntimeError("Production requires explicit secure secret, restricted origins and disabled demo OTP")
@@ -193,6 +196,13 @@ class MileageEvidence(Base):
     end_km: Mapped[float | None] = mapped_column(Float, nullable=True)
     start_confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
     end_confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class AuthWindow(Base):
+    __tablename__ = "auth_windows"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    bucket: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    count: Mapped[int] = mapped_column(Integer, default=1)
 
 
 class LoginChallenge(Base):
@@ -1461,9 +1471,9 @@ def demo_config():
 async def secure_response(request, call_next):
     path = request.url.path
     if request.method == "POST" and (path.startswith("/api/auth/") or path.endswith("/otp") or path.endswith("/verify-otp")):
-        # Process-local abuse mitigation; configure upstream distributed rate limiting in production.
+        # Shared database-backed fixed window, consistent across app workers.
         ip = request.client.host if request.client else "unknown"
-        if not allow_auth_attempt(ip):
+        if not await run_in_threadpool(allow_auth_attempt, ip):
             return Response('{"detail":"Too many requests; try again later"}', status_code=429, media_type="application/json", headers={"Cache-Control":"no-store"})
     response = await call_next(request)
     if path.startswith("/api/"):
@@ -1480,26 +1490,22 @@ def ensure_market_boundary(booking, user, db):
         raise HTTPException(status_code=404, detail="Booking not found")
 
 
-_auth_attempts = {}
-_auth_lock = threading.Lock()
-
-
 def allow_auth_attempt(ip):
-    now = time.monotonic()
-    with _auth_lock:
-        if len(_auth_attempts) >= 10000:
-            expired = [key for key, values in _auth_attempts.items() if not values or now-values[-1] > 60]
-            for key in expired:
-                del _auth_attempts[key]
-            if len(_auth_attempts) >= 10000 and ip not in _auth_attempts:
-                return False
-        values = _auth_attempts.setdefault(ip, deque())
-        while values and now-values[0] > 60:
-            values.popleft()
-        if len(values) >= 60:
-            return False
-        values.append(now)
-        return True
+    bucket = int(time.time()) // 60
+    key = hashlib.sha256(ip.encode()).hexdigest()
+    limit = 120 if os.getenv("TRUCKLINK_ENV") not in {"staging","production"} else 60
+    with SessionLocal() as db:
+        # Both supported dialects implement atomic UPSERT; no process-local counters.
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+        insert = pg_insert if db.bind.dialect.name == "postgresql" else sqlite_insert
+        stmt = insert(AuthWindow).values(key=key,bucket=bucket,count=1)
+        stmt = stmt.on_conflict_do_update(index_elements=["key","bucket"],set_={"count":AuthWindow.count+1},where=AuthWindow.count < limit)
+        result = db.execute(stmt)
+        if secrets.randbelow(100) == 0:
+            db.execute(delete(AuthWindow).where(AuthWindow.bucket < bucket-5))
+        db.commit()
+        return result.rowcount == 1
 
 
 def lock_booking(booking, db):
@@ -1590,3 +1596,10 @@ def revoke_session(user: User = Depends(current_user), db: Session = Depends(get
     db.execute(update(User).where(User.id == user.id).values(auth_version=User.auth_version+1))
     db.commit()
     return {"status":"signed_out_all_sessions"}
+
+
+# Same-origin deployment serves the built UI without a second service.
+if os.getenv("TRUCKLINK_SERVE_UI") == "true":
+    from fastapi.staticfiles import StaticFiles
+    ui_dir = Path(os.getenv("TRUCKLINK_UI_DIR", "/app/frontend/dist"))
+    app.mount("/", StaticFiles(directory=ui_dir, html=True), name="frontend")
